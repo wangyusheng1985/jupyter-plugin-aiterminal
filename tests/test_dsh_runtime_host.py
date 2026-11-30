@@ -25,7 +25,13 @@ class FakeTransport:
     async def start(self) -> None:
         self.started += 1
 
-    async def request(self, method: str, params: Any = None, timeout: float | None = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        params: Any = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> Any:
         self.requests.append((method, params))
         if method == "initialize":
             return {"protocolVersion": 1}
@@ -277,7 +283,13 @@ def test_initialize_once_and_session_new_per_workspace(tmp_path: Path) -> None:
 
 
 class BadProtocolTransport(FakeTransport):
-    async def request(self, method: str, params: Any = None, timeout: float | None = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        params: Any = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> Any:
         if method == "initialize":
             self.requests.append((method, params))
             return {"protocolVersion": 2}

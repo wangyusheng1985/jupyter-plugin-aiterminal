@@ -216,6 +216,11 @@ export interface WorkspaceUiInput {
   selectedCellId: string | null;
   activeRun: { id: string; cellId: string } | null;
   queueCount: number;
+  /**
+   * Cells still drawn as running/pending. A leftover one has no active run, but
+   * the stop control must stay usable so the user can clear it.
+   */
+  unsettledCellCount?: number;
   contextState: AgentContextState;
   contextNativeCount?: number;
   contextBridgedCount?: number;
@@ -255,7 +260,8 @@ export function workspaceUiState(input: WorkspaceUiInput): WorkspaceUiState {
   return {
     ...input,
     savePhase,
-    interruptAvailable: input.activeRun !== null,
+    interruptAvailable:
+      input.activeRun !== null || (input.unsettledCellCount ?? 0) > 0,
     connectionLabel,
     executionLabel,
     contextLabel,
@@ -272,6 +278,7 @@ export function workspaceUiStateKey(state: WorkspaceUiState): string {
     selectedCellId: state.selectedCellId,
     activeRun: state.activeRun,
     queueCount: state.queueCount,
+    unsettledCellCount: state.unsettledCellCount ?? 0,
     contextState: state.contextState,
     contextNativeCount: state.contextNativeCount ?? 0,
     contextBridgedCount: state.contextBridgedCount ?? 0,

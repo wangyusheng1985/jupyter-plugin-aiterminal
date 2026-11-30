@@ -474,6 +474,69 @@ describe('AgentSession', () => {
       cwd: '/root'
     });
   });
+
+  it('retries a dropped socket automatically with backoff', () => {
+    jest.useFakeTimers();
+    try {
+      const created: FakeWebSocket[] = [];
+      const session = new AgentSession({
+        wsUrl: 'ws://example',
+        WebSocket: class extends FakeWebSocket {
+          constructor(url: string) {
+            super(url);
+            created.push(this);
+          }
+        },
+        appendToken: false,
+        token: ''
+      } as never);
+      session.connect();
+      created[0].open();
+      created[0].close();
+      expect(created).toHaveLength(1);
+
+      jest.advanceTimersByTime(999);
+      expect(created).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(created).toHaveLength(2);
+
+      // A second failure backs off further instead of hammering the server.
+      created[1].close();
+      jest.advanceTimersByTime(1999);
+      expect(created).toHaveLength(2);
+      jest.advanceTimersByTime(1);
+      expect(created).toHaveLength(3);
+
+      // An explicit close stops the retry loop.
+      session.close();
+      created[2].close();
+      jest.advanceTimersByTime(60000);
+      expect(created).toHaveLength(3);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('reconnects immediately on demand', () => {
+    const created: FakeWebSocket[] = [];
+    const session = new AgentSession({
+      wsUrl: 'ws://example',
+      WebSocket: class extends FakeWebSocket {
+        constructor(url: string) {
+          super(url);
+          created.push(this);
+        }
+      },
+      appendToken: false,
+      token: ''
+    } as never);
+    session.connect();
+    created[0].open();
+    created[0].close();
+    session.reconnectNow();
+    expect(created).toHaveLength(2);
+    session.close();
+  });
 });
 
 describe('AgentSession DSH channel', () => {

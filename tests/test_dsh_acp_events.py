@@ -33,6 +33,8 @@ import pytest
 
 from jupyter_aiterminal.dsh_acp_events import (
     OUTPUT_SUMMARY_MAX_CHARACTERS,
+    TOOL_INPUT_MAX_CHARACTERS,
+    TOOL_OUTPUT_MAX_CHARACTERS,
     DshAcpEventProjector,
 )
 
@@ -198,7 +200,39 @@ def test_tool_call_projects_started_activity_without_leaking_raw_input() -> None
             "toolName": "bash",
         }
     ]
+    # The raw payload stays off the wire event, but the host bridge can still
+    # read the bounded projection for the execution record.
     assert secret not in json.dumps(events)
+    assert projector.tool_input("call_acp_1") == {"command": secret}
+    assert projector.tool_input("call_missing") is None
+
+
+def test_tool_input_projection_is_bounded_and_masks_api_keys() -> None:
+    projector = _projector()
+    projector.project_notification(
+        *_tool_call(
+            tool_call_id="call_key",
+            raw_input={"command": "curl -H 'x-api-key: sk-abcdefgh12345678' x"},
+        )
+    )
+    assert projector.tool_input("call_key") == {
+        "command": "curl -H 'x-api-key: [redacted]' x"
+    }
+
+    projector.project_notification(
+        *_tool_call(tool_call_id="call_huge", raw_input={"command": "x" * 10_000})
+    )
+    bounded = projector.tool_input("call_huge")
+    assert isinstance(bounded, str)
+    assert len(bounded) == TOOL_INPUT_MAX_CHARACTERS + 1
+    assert bounded.endswith("\u2026")
+
+    projector.project_notification(
+        *_tool_call(tool_call_id="call_empty", raw_input={})
+    )
+    # An explicitly empty input is stored as-is; the renderer drops it.
+    assert projector.tool_input("call_empty") == {}
+    assert projector.tool_input("call_missing") is None
 
 
 def test_tool_call_update_completed_projects_bounded_output_summary() -> None:
@@ -214,6 +248,27 @@ def test_tool_call_update_completed_projects_bounded_output_summary() -> None:
     assert len(event["outputSummary"]) == OUTPUT_SUMMARY_MAX_CHARACTERS + 1
     assert event["outputSummary"].endswith("\u2026")
     assert "rawInput" not in event
+    # The execution record gets the whole result, not the short summary.
+    assert projector.tool_output("call_acp_1") == long_text
+
+
+def test_tool_output_keeps_long_results_and_has_a_safety_cap() -> None:
+    projector = _projector()
+    projector.project_notification(*_tool_call())
+    body = "line of log output\n" * 2000
+    projector.project_notification(*_tool_update(text=body))
+    assert projector.tool_output("call_acp_1") == body
+
+    projector.project_notification(*_tool_call(tool_call_id="call_huge"))
+    huge = "y" * (TOOL_OUTPUT_MAX_CHARACTERS + 500)
+    projector.project_notification(
+        *_tool_update(tool_call_id="call_huge", text=huge)
+    )
+    bounded = projector.tool_output("call_huge")
+    assert bounded is not None
+    assert len(bounded) == TOOL_OUTPUT_MAX_CHARACTERS + 1
+    assert bounded.endswith("\u2026")
+    assert projector.tool_output("call_missing") is None
 
 
 def test_tool_call_update_failed_projects_error_and_is_idempotent() -> None:

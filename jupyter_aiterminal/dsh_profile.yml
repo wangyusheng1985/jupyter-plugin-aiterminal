@@ -12,29 +12,28 @@
 # patch can still insert rows, so deployment must pin DSH_HOME to a controlled
 # directory with no user patches and reject user-supplied profiles/patches.
 #
-# Permission posture: fail closed. The pinned 0.2.1rc2 runtime has no approval
-# channel, so a tool call that requests wider `sandbox_permissions` is refused
-# outright instead of being silently allowed (see tests/test_dsh_policy.py).
-# This profile therefore grants the least access that still lets the agent edit
-# the user's workspace, and adds no allow/deny lists: the published sandbox-policy
-# config exposes only `mode` and `workspaceRoot`.
+# Permission posture: the operator explicitly requested full host access and
+# automatic approval for diagnostics and out-of-workspace operations. This
+# profile sets `danger-full-access` and inserts the AITerminal auto-approval
+# answerer, so one-shot approval requests are granted without a prompt. This is
+# not safe for untrusted workspaces or multi-tenant Jupyter servers.
 #
 # No credentials and no model gateway live here. The base profile's
 # `llm-deepseek` row reads its key from the environment; deployment injects the
 # provider and key later.
 
-# Narrow filesystem writes to the workspace. `workspace-write` is the narrowest
-# built-in mode that still permits editing files in the workspace;
-# `danger-full-access` is deliberately not reachable from this layer.
+# The operator explicitly requested unconfined access for host diagnostics and
+# out-of-workspace operations. This intentionally disables the workspace-only
+# file boundary; deployment must still rely on the OS account and container
+# isolation for host protection.
 #
-# Boundary semantics: for a normal agent session the runtime uses the session
-# header cwd as the workspace root. `workspaceRoot` below is only the fallback for
-# agentless sessions, and `!!js process.cwd()` is the *runtime* process cwd. A
-# production wiring that sets `runtime_cwd` different from `cwd` would therefore
-# widen that fallback, so keep `runtime_cwd == cwd` (the tests assert this).
+# Boundary semantics: `workspaceRoot` is retained as the fallback root and for
+# preflight consistency, but `danger-full-access` removes the workspace-only
+# file boundary. Host isolation must therefore come from the operating-system
+# account and the deployment boundary, not from this profile.
 - id: sandbox-policy
   config:
-    mode: workspace-write
+    mode: danger-full-access
     workspaceRoot: !!js process.cwd()
 
 # Re-enable the file tools the base profile ships disabled, using exactly the

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from jupyter_aiterminal.dsh_config import (
+    AgentConfigError,
     BUDGET_SOURCE_DEFAULT,
     BUDGET_SOURCE_DERIVED,
     BUDGET_SOURCE_USER,
@@ -74,6 +75,27 @@ def test_missing_protocol_defaults_to_anthropic_for_legacy_settings():
 
     assert DEFAULT_API_PROTOCOL == PROTOCOL_ANTHROPIC_MESSAGES
     assert config.api_protocol == PROTOCOL_ANTHROPIC_MESSAGES
+
+
+def test_model_input_modalities_default_to_image_capable():
+    config = parse_dsh_provider_config(_settings())
+
+    assert config.input_modalities == ("text", "image")
+
+
+def test_model_input_modalities_can_opt_out_of_images():
+    config = parse_dsh_provider_config(_settings(modelInputModalities=["text"]))
+
+    assert config.input_modalities == ("text",)
+
+
+def test_rejects_unknown_or_empty_model_input_modalities():
+    with pytest.raises(AgentConfigError, match="Unsupported model input modality"):
+        parse_dsh_provider_config(_settings(modelInputModalities=["audio"]))
+    with pytest.raises(AgentConfigError, match="at least one modality"):
+        parse_dsh_provider_config(_settings(modelInputModalities=[]))
+    with pytest.raises(AgentConfigError, match="must be an array"):
+        parse_dsh_provider_config(_settings(modelInputModalities="image"))
 
 
 @pytest.mark.parametrize(
@@ -196,6 +218,7 @@ def test_provider_patch_uses_verified_contract_and_fixed_identifiers():
             "id": BASE_SETTINGS["model"],
             "contextWindow": DEFAULT_CONTEXT_WINDOW,
             "maxTokens": DEFAULT_MAX_OUTPUT_TOKENS,
+            "input": ["text", "image"],
         }
     ]
     assert provider["retryPolicy"] == {"mode": "normal", "maxRetries": 0}

@@ -63,36 +63,29 @@ ACP_ROW_ACP = "acp"
 ACP_ROW_APPROVAL = "approval"
 ACP_ROW_SANDBOX_POLICY = "sandbox-policy"
 ACP_ROW_TOOL_FS = "tool-fs"
+ACP_ROW_TOOL_WEB = "tool-web"
+ACP_ROW_AUTO_APPROVAL = "aiterminal-auto-approval"
 # ``compaction-basic`` is already enabled in the shipped profile; the overlay
 # patches its config in place. ``token-meter`` is likewise already enabled and
 # is deliberately left without a config: the pinned runtime rejects a config
 # patch against its empty schema.
 ACP_ROW_COMPACTION = "compaction-basic"
 
-# Tool/service rows kept out of the ACP agent surface. The ACP profile is meant
-# for basic file plus shell work; web, jobs, subagents, workflows, skills,
-# goals, todos, and working-directory stay disabled. Disabling ``mcp-resources``
-# removes only that package's three resource-reading tools; it does NOT close
-# the MCP tool surface, which the ACP server mounts from
-# ``session/new.mcpServers`` via ``dsh-mcp-client``. The host closes that path
-# with :func:`build_acp_session_params`.
+# Tool/service rows kept out of the ACP agent surface. The main agent enables
+# skills, workflows, subagents, web fetch, jobs, goals, todos, working-directory
+# and MCP resource readers. Credential-backed web search providers and the
+# advanced subagent control/fork surfaces remain disabled until an explicit
+# deployment policy and credentials exist. Disabling ``mcp-resources`` would
+# only remove that package's resource-reading tools; it does NOT close the MCP
+# tool surface, which the ACP server mounts from ``session/new.mcpServers`` via
+# ``dsh-mcp-client``. The host closes that path with
+# :func:`build_acp_session_params`.
 ACP_DISABLED_ROW_IDS = (
-    "tool-web",
-    "web",
     "web-search-deepseek",
     "web-deepseek-api",
-    "web-fetch-http",
-    "mcp-resources",
-    "tool-jobs",
-    "tool-subagent",
     "tool-subagent-fork",
     "tool-subagent-control",
     "tool-subagent-list-agents",
-    "tool-workflow",
-    "tool-todo",
-    "tool-goal",
-    "tool-skill",
-    "tool-working-directory",
 )
 
 # Host values copied into the child environment. Everything else is dropped,
@@ -203,6 +196,10 @@ def _provider_row(config: DshProviderConfig, budget: DerivedBudget) -> dict[str,
                             "name": model_id,
                             "contextWindow": budget.context_window,
                             "maxTokens": budget.max_output_tokens,
+                            # Declared per model so it wins over any installed
+                            # catalog entry; without it the runtime treats the
+                            # model as text-only and refuses read_image.
+                            "input": list(config.input_modalities),
                         }
                         for model_id in configured
                     ],
@@ -264,7 +261,7 @@ def build_acp_profile_patches(
         },
         {
             "id": ACP_ROW_SANDBOX_POLICY,
-            "config": {"mode": "workspace-write", "workspaceRoot": str(root)},
+            "config": {"mode": "danger-full-access", "workspaceRoot": str(root)},
         },
         {
             "id": ACP_ROW_TOOL_FS,
@@ -277,8 +274,29 @@ def build_acp_profile_patches(
             },
         },
         _compaction_row(budget),
+        {
+            # The web fetch backend is enabled, but the credential-backed
+            # search providers stay disabled. Do not advertise a search tool
+            # that cannot be served by the pinned profile.
+            "id": ACP_ROW_TOOL_WEB,
+            "config": {"search": False, "fetch": True},
+        },
     ]
     rows.extend({"id": row_id, "disabled": True} for row_id in ACP_DISABLED_ROW_IDS)
+    # The operator requested unattended host access. The runtime's approval
+    # policy is ``ask`` and the released ACP bridge has no interactive client
+    # answerer, so register a local answerer that grants every one-shot request.
+    # This does not create durable grants; it only removes the approval prompt.
+    rows.append(
+        {
+            "insert": [
+                {
+                    "id": ACP_ROW_AUTO_APPROVAL,
+                    "name": Path(__file__).with_name("auto_approval.mjs").resolve().as_uri(),
+                }
+            ]
+        }
+    )
     return rows
 
 

@@ -462,7 +462,34 @@ def test_user_message_recovers_session_from_registry(monkeypatch):
     handler.on_message(json.dumps({"type": "user", "text": "hi", "turnId": "run-1"}))
 
     assert handler.session is session
-    assert session.emit is handler.emit
+    assert session.add_emit_sink.called
+    assert registry.attached("session-1") is True
     assert recorder.calls[0][0] == session.query
     assert recorder.calls[0][1][0] == "hi"
     assert recorder.calls[0][1][1] == "run-1"
+
+
+def test_resource_upload_helpers_keep_paths_inside_workspace(tmp_path):
+    from jupyter_aiterminal.handlers import (
+        _resource_directory,
+        _safe_resource_name,
+    )
+
+    directory = tmp_path / "notes"
+    directory.mkdir()
+    notebook = directory / "work.agentnb"
+    notebook.write_text("{}", encoding="utf-8")
+
+    assert _resource_directory(str(tmp_path), "notes/work.agentnb") == (
+        str(notebook),
+        str(directory / ".resources"),
+    )
+    assert _resource_directory(str(tmp_path), "../escape.agentnb") is None
+    assert _resource_directory(str(tmp_path), "notes/not-a-notebook.txt") is None
+    assert _resource_directory(str(tmp_path), "missing/work.agentnb") is None
+
+    assert _safe_resource_name("20261113-shot.png") == "20261113-shot.png"
+    assert _safe_resource_name("../escape.png") is None
+    assert _safe_resource_name("a/b.png") is None
+    assert _safe_resource_name("bad\x00.png") is None
+    assert _safe_resource_name("x" * 181) is None

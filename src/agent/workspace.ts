@@ -1,12 +1,12 @@
-import { Notification } from '@jupyterlab/apputils';
+import { Notification as JupyterNotification } from '@jupyterlab/apputils';
+import { URLExt } from '@jupyterlab/coreutils';
+import { ServerConnection } from '@jupyterlab/services';
 import type { DocumentRegistry } from '@jupyterlab/docregistry';
 import type { IRenderMimeRegistry } from '@jupyterlab/rendermime';
 import type { Message } from '@lumino/messaging';
-import { BoxPanel, Panel, Widget } from '@lumino/widgets';
+import { Panel, Widget } from '@lumino/widgets';
 
 import { AGENT_PANEL_CLASS, ShutdownCoordinator } from '../theme';
-import { BtwPanel, type BtwSendBackOutcome } from './btw';
-import { answerNumberForCell, isAnswerCard } from './btw-protocol';
 import {
   getResumableDshSessionReference,
   normalizeAgentSessionId,
@@ -27,7 +27,6 @@ import { mapHistoryKey, mapWorkspaceKey, strokeFromEvent } from './keys';
 import { renderMarkdownSource } from './markdown';
 import { CellNavigatorView } from './navigator';
 import {
-  isShellEscapeSource,
   resolveRunExecution,
   WorkspaceNotebook,
   type RunRequest,
@@ -116,7 +115,10 @@ export interface CellHandlers {
     activityId: string
   ) => void;
   onRetryTurn?: (cellId: string, turnId: string) => void;
-  onBtwTurn?: (cellId: string, turnId: string) => void;
+  onExportPdf?: (cellId: string, turnId: string) => void;
+  /** Upload clipboard files and return their workspace-relative paths. */
+  onPasteFiles?: (files: File[]) => Promise<string[]>;
+  onPasteError?: (message: string) => void;
   rendermime: IRenderMimeRegistry | null;
 }
 
@@ -128,17 +130,23 @@ interface PendingContextSubmission {
 
 type HistoryChoiceReason = 'uncovered' | 'unavailable';
 
+/** Grace period before a stop request settles the cell without the server. */
+const INTERRUPT_SETTLE_TIMEOUT_MS = 45000;
+
 export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
   readonly notebook = new WorkspaceNotebook();
   readonly session: AgentSession;
   readonly inputHistory = new WorkspaceInputHistory();
   private closing = false;
   private aiInterruptRequested = false;
+  private archiveAfterCompaction = false;
+  private interruptTimer: ReturnType<typeof setTimeout> | null = null;
+  private notificationPermissionRequested = false;
+  private savedScrollTop = 0;
+  private restoreScrollFrame = 0;
   private readonly shutdown = new ShutdownCoordinator();
   private readonly notebookView: NotebookView;
   private readonly body: Panel;
-  private readonly split: BoxPanel;
-  private readonly btwPanel: BtwPanel;
   private readonly navigatorView: CellNavigatorView;
   private readonly status: StatusBar;
   private readonly returnLatestButton: HTMLButtonElement;
@@ -168,16 +176,6 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
   private unsubscribeDsh: (() => void) | null = null;
   private dshOwnedSession: string | null = null;
   private documentActivator: (() => void) | null = null;
-  private readonly sendBackWaiters = new Map<
-    string,
-    (accepted: boolean) => void
-  >();
-  /**
-   * Send-back cells that were inserted but not submitted, keyed by their text.
-   * A repeated delivery of the same text reuses that cell instead of inserting
-   * a second copy.
-   */
-  private readonly pendingSendBackCells = new Map<string, string>();
 
   constructor(
     private readonly rendermime: IRenderMimeRegistry | null = null,
@@ -235,7 +233,9 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
       onRevealTurnFailure: (cellId, turnId, activityId) =>
         this.revealTurnFailure(cellId, turnId, activityId),
       onRetryTurn: (cellId, turnId) => this.prepareRetry(cellId, turnId),
-      onBtwTurn: (cellId, turnId) => this.openBtwTurn(cellId, turnId),
+      onExportPdf: (cellId, turnId) => this.exportCellPdf(cellId, turnId),
+      onPasteFiles: files => this.uploadPastedFiles(files),
+      onPasteError: message => this.status.setMessage(message),
       rendermime: this.rendermime
     });
     this.navigatorView = new CellNavigatorView({
@@ -269,34 +269,10 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
         void this.saveCoordinator.retry().catch(() => undefined);
       },
       onSelectModel: value => this.selectModel(value),
-      onCompact: () => this.runCompact()
+      onCompact: () => this.runCompact(),
+      onArchive: () => this.runArchive()
     });
-    this.btwPanel = new BtwPanel({
-      notebook: () => this.notebookPath(),
-      isMainBusy: () => this.session.running || this.notebook.busy(),
-      canSend: () => this.canSendBack(),
-      sendBack: text => this.insertSendBackCell(text),
-      awaitAccepted: runId => this.awaitSendBackAccepted(runId),
-      flush: () => this.flushSave(),
-      answerNumber: cellId =>
-        answerNumberForCell(
-          this.notebook.cells.map(cell => ({
-            id: cell.id,
-            kind: cell.kind,
-            turn: cell.turn,
-            blocks: cell.blocks
-          })),
-          cellId
-        )
-    });
-    this.btwPanel.hide();
-    this.split = new BoxPanel({ direction: 'left-to-right' });
-    this.split.addClass('jp-AgentWorkspace-split');
-    this.split.addWidget(this.body);
-    this.split.addWidget(this.btwPanel);
-    BoxPanel.setStretch(this.body, 1);
-    BoxPanel.setStretch(this.btwPanel, 0);
-    this.addWidget(this.split);
+    this.addWidget(this.body);
     this.addWidget(this.status);
     this.node.tabIndex = -1;
     this.copyButton = new SelectionCopyButton(this.node);
@@ -348,17 +324,82 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
       this.onNotebookScrollKey,
       true
     );
+    this.notebookView.node.addEventListener(
+      'scroll',
+      () => {
+        // Ignore resets that happen while this tab is hidden; the last visible
+        // position is the one to restore on re-activation.
+        if (this.isVisible) {
+          this.savedScrollTop = this.notebookView.node.scrollTop;
+        }
+      },
+      { passive: true }
+    );
     this.createViewportObserver();
     this.session.subscribe(() => this.onSessionChange());
     this.unsubscribeDsh = this.session.subscribeDsh(event =>
       this.onDshEvent(event)
     );
+    // A sleeping tab or a temporary network drop must not need a manual
+    // reload: reconnect as soon as the browser knows it can.
+    window.addEventListener('online', this.onBrowserOnline);
+    document.addEventListener(
+      'visibilitychange',
+      this.onBrowserVisibilityChange
+    );
     this.refresh();
+  }
+
+  private readonly onBrowserOnline = (): void => {
+    this.reconnectSession();
+  };
+
+  private readonly onBrowserVisibilityChange = (): void => {
+    if (document.visibilityState !== 'visible') return;
+    this.reconnectSession();
+  };
+
+  private reconnectSession(): void {
+    if (this.closing || this.session.connected) return;
+    this.session.reconnectNow();
+    this.status.setMessage('Reconnecting to the Agent server…');
   }
 
   protected onActivateRequest(msg: Message): void {
     super.onActivateRequest(msg);
     this.node.focus({ preventScroll: true });
+    this.restoreScrollPosition();
+  }
+
+  protected onBeforeHide(msg: Message): void {
+    if (this.notebookView.node) {
+      this.savedScrollTop = this.notebookView.node.scrollTop;
+    }
+    super.onBeforeHide(msg);
+  }
+
+  protected onAfterShow(msg: Message): void {
+    super.onAfterShow(msg);
+    this.restoreScrollPosition();
+  }
+
+  /**
+   * Restore the cell-list scroll position after a tab switch. Runs after the
+   * next frame because JupyterLab may attach/show the document after the shell
+   * signal has already fired.
+   */
+  restoreScrollPosition(): void {
+    if (this.isDisposed) return;
+    if (this.restoreScrollFrame) {
+      window.cancelAnimationFrame(this.restoreScrollFrame);
+    }
+    this.restoreScrollFrame = window.requestAnimationFrame(() => {
+      this.restoreScrollFrame = 0;
+      if (this.isDisposed || !this.isVisible) return;
+      const node = this.notebookView.node;
+      const maxScrollTop = Math.max(0, node.scrollHeight - node.clientHeight);
+      node.scrollTop = Math.min(this.savedScrollTop, maxScrollTop);
+    });
   }
 
   start(): void {
@@ -391,6 +432,9 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
         ? { id: activeRun.id, cellId: activeRun.cellId }
         : null,
       queueCount: this.notebook.queuedRuns.length,
+      unsettledCellCount: this.notebook.cells.filter(
+        cell => cell.status === 'running' || cell.status === 'pending'
+      ).length,
       contextState: this.session.contextState,
       contextNativeCount: membership.nativeCount,
       contextBridgedCount: membership.bridgedCount,
@@ -409,6 +453,14 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
    * Install the callback that raises this document's JupyterLab tab. The
    * widget factory owns the widget id, so the content cannot activate itself.
    */
+  /**
+   * The dense session status bar. The plugin hosts it in JupyterLab's global
+   * status bar instead of keeping a second bar at the bottom of the tab.
+   */
+  get statusBar(): StatusBar {
+    return this.status;
+  }
+
   setDocumentActivator(activate: (() => void) | null): void {
     this.documentActivator = activate;
   }
@@ -537,14 +589,97 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
 
   interrupt(): void {
     const request = this.notebook.activeRun;
-    if (request?.kind === 'ai') {
-      this.aiInterruptRequested = true;
-      this.session.interrupt();
+    const unsettled = this.notebook.cells.filter(
+      cell => cell.status === 'running' || cell.status === 'pending'
+    );
+    if (!request && unsettled.length === 0) return;
+    if (!request || !this.session.connected) {
+      // Nothing the server can cancel from this view. Clear the leftover
+      // running state locally instead of leaving a cell that never settles.
+      this.settleCellsLocally(
+        request ? [request.cellId] : unsettled.map(cell => cell.id)
+      );
+      this.status.setMessage(
+        request
+          ? 'The Agent server is disconnected. Cleared the running state locally; the server may still be executing this turn.'
+          : 'No live Agent turn for this view. Cleared the leftover running state.'
+      );
       return;
     }
-    if (request?.kind === 'command') {
+    this.status.setMessage('Stopping…');
+    if (request.kind === 'ai') {
+      this.aiInterruptRequested = true;
+      this.session.interrupt();
+      this.armInterruptWatchdog(request.id);
+      return;
+    }
+    if (request.kind === 'command') {
       this.session.interruptExec();
     }
+  }
+
+  /**
+   * Mark cells interrupted without waiting for the server.
+   *
+   * Used when there is no attached run to cancel: the browser must not keep a
+   * cell visually running forever just because the server has nothing to say.
+   */
+  private settleCellsLocally(cellIds: string[]): void {
+    const request = this.notebook.activeRun;
+    let changed = false;
+    for (const cellId of cellIds) {
+      const cell = this.notebook.cells.find(
+        candidate => candidate.id === cellId
+      );
+      if (!cell) continue;
+      if (
+        cell.status !== 'running' &&
+        cell.status !== 'pending' &&
+        cell.status !== 'queued'
+      ) {
+        continue;
+      }
+      cell.status = 'interrupted';
+      if (
+        cell.turn &&
+        (cell.turn.status === 'running' || cell.turn.status === 'pending')
+      ) {
+        cell.turn = setTurnStatus(cell.turn, 'interrupted', cell.blocks);
+      }
+      changed = true;
+    }
+    if (changed) {
+      this.refresh();
+      this.persistNow();
+    }
+    if (request && cellIds.includes(request.cellId)) {
+      this.finishRun(request.id, '', 'interrupted');
+    }
+  }
+
+  /**
+   * The runtime can take a while to unwind a cancelled prompt. If no terminal
+   * event arrives, settle the cell so one stuck stop cannot freeze the panel.
+   */
+  private armInterruptWatchdog(requestId: string): void {
+    if (this.interruptTimer !== null) {
+      window.clearTimeout(this.interruptTimer);
+    }
+    this.interruptTimer = window.setTimeout(() => {
+      this.interruptTimer = null;
+      const request = this.notebook.activeRun;
+      if (!request || request.id !== requestId) return;
+      this.settleCellsLocally([request.cellId]);
+      this.status.setMessage(
+        'The Agent server did not confirm the stop; the running cell was cleared locally.'
+      );
+    }, INTERRUPT_SETTLE_TIMEOUT_MS);
+  }
+
+  private clearInterruptWatchdog(): void {
+    if (this.interruptTimer === null) return;
+    window.clearTimeout(this.interruptTimer);
+    this.interruptTimer = null;
   }
 
   shutdownOnce(): Promise<void> {
@@ -595,9 +730,16 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
       this.viewportFrame = 0;
     }
     this.uiListeners.clear();
+    this.clearInterruptWatchdog();
+    window.removeEventListener('online', this.onBrowserOnline);
+    document.removeEventListener(
+      'visibilitychange',
+      this.onBrowserVisibilityChange
+    );
     this.unsubscribeDsh?.();
     this.unsubscribeDsh = null;
     if (hadPendingRuns) this.persistNow();
+    if (!this.status.isDisposed) this.status.dispose();
     void this.shutdownOnce().catch(error => {
       console.error(`Agent Workspace not shut down: ${error}`);
     });
@@ -640,6 +782,20 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
 
   private toggleOutputCollapsed(index: number): void {
     this.notebook.toggleOutputCollapsed(index);
+    this.refresh();
+    this.persistSoon();
+  }
+
+  collapseAllOutputs(): void {
+    this.setAllOutputsCollapsed(true);
+  }
+
+  expandAllOutputs(): void {
+    this.setAllOutputsCollapsed(false);
+  }
+
+  private setAllOutputsCollapsed(collapsed: boolean): void {
+    if (!this.notebook.setAllOutputCollapsed(collapsed)) return;
     this.refresh();
     this.persistSoon();
   }
@@ -703,159 +859,50 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
     return path.endsWith('.agentnb') ? path : null;
   }
 
-  private openBtwTurn(cellId: string, turnId: string): void {
-    if (this.documentLoadErrorState) {
-      this.reportDocumentLoadError();
-      return;
-    }
-    const cell = this.notebook.cells.find(item => item.id === cellId);
-    // Only a persisted answer card may open BTW. This uses the same rule as
-    // the server snapshot builder, so a legacy cell (no persisted turn) never
-    // opens a panel that cannot snapshot anything.
-    const turn = cell?.turn ?? null;
-    if (!cell || !turn || turn.id !== turnId) return;
-    if (
-      !isAnswerCard({
-        id: cell.id,
-        kind: cell.kind,
-        turn,
-        blocks: cell.blocks
-      })
-    ) {
-      return;
-    }
-    // Opening the panel never starts a model call; the BTW thread and its
-    // fixed snapshot are created on the first sent message.
-    void this.btwPanel.open(cellId).catch(() => undefined);
-  }
-
-  /** Whether a new send-back run can be submitted right now. */
-  private canSendBack(): boolean {
-    return (
-      !this.closing &&
-      !this.documentLoadErrorState &&
-      this.context !== null &&
-      this.pendingContextSubmission === null &&
-      !this.session.running &&
-      !this.notebook.busy()
+  private exportCellPdf(cellId: string, turnId: string): void {
+    const cell = this.notebook.cells.find(candidate => candidate.id === cellId);
+    if (!cell) return;
+    const turn = cell.turn;
+    if (!turn || turn.id !== turnId) return;
+    const fileName = this.notebookPath()?.split('/').pop() ?? 'AI Terminal';
+    const position = cell.executionCount ?? '?';
+    const title = `${fileName} · ${cell.kind === 'ai' ? 'Agent cell' : 'Command cell'} [${position}]`;
+    const cellNode = this.notebookView.cellElement(cellId);
+    const output = cellNode?.querySelector<HTMLElement>(
+      '.jp-AgentWorkspace-row.is-output .jp-AgentWorkspace-cellOutput'
     );
-  }
-
-  /** The still-unsubmitted send-back cell holding exactly this text, if any. */
-  private findPendingSendBackCell(text: string): WorkspaceCell | null {
-    const cellId = this.pendingSendBackCells.get(text);
-    if (!cellId) return null;
-    const cell = this.notebook.cells.find(item => item.id === cellId);
-    if (!cell) {
-      this.pendingSendBackCells.delete(text);
-      return null;
+    const outputHtml = output
+      ? printableOutputHtml(output)
+      : `<pre>${escapePdfHtml(pdfOutputText(cell))}</pre>`;
+    const html = buildCellPdfHtml(title, outputHtml, pdfDocumentStyles());
+    const opened = window.open('', '_blank');
+    if (!opened) {
+      this.status.setMessage(
+        'Allow pop-ups for this site to export the cell as PDF.'
+      );
+      return;
     }
-    if (
-      cell.turn !== null ||
-      cell.status !== 'idle' ||
-      cell.executionCount !== null
-    ) {
-      // The user already ran or edited it into a real turn: stop reusing it.
-      this.pendingSendBackCells.delete(text);
-      return null;
-    }
-    return cell;
-  }
-
-  /**
-   * Insert send-back text into a new main input cell and submit it when the
-   * session is idle. Existing cells and their history are never modified.
-   *
-   * ``sent`` means the notebook accepted the run (and will send it), so only
-   * that outcome may be acknowledged as delivered. ``inserted`` means nothing
-   * was inserted because the main session cannot take a run right now; the
-   * queued entry stays queued and is retried when the session is idle.
-   * ``blocked`` means the text can never be delivered automatically and says
-   * why.
-   *
-   * The busy check runs *before* any cell is created, so a busy session never
-   * leaves an unsubmitted cell behind. If an earlier attempt did leave one, a
-   * repeat delivery of the same text reuses that cell instead of inserting a
-   * second copy.
-   */
-  private insertSendBackCell(text: string): BtwSendBackOutcome {
-    if (this.closing) {
-      return {
-        status: 'blocked',
-        message:
-          'This workspace is closing, so the BTW answer was not sent back.'
-      };
-    }
-    if (this.documentLoadErrorState || !this.context) {
-      return {
-        status: 'blocked',
-        message:
-          'Save this workspace as a notebook before sending a BTW answer back.'
-      };
-    }
-    // A leading ``!`` would be resolved as a shell command by the notebook's
-    // own execution resolver. Auto-running a side-chat answer as a command is
-    // not what "send to main session" means, so refuse instead of guessing.
-    if (isShellEscapeSource(text)) {
-      return {
-        status: 'blocked',
-        message:
-          'This answer starts with "!", which the notebook would run as a ' +
-          'shell command. Sending it back was blocked; copy it instead if you ' +
-          'want a command.'
-      };
-    }
-    if (!this.canSendBack()) {
-      // Nothing is inserted while the main session is busy, so a later retry
-      // cannot duplicate a cell.
-      return { status: 'inserted' };
-    }
-    const pending = this.findPendingSendBackCell(text);
-    let index: number;
-    if (pending) {
-      // Reuse the cell an earlier attempt inserted; never a second copy.
-      index = this.notebook.cells.findIndex(item => item.id === pending.id);
-      this.notebook.select(index);
-    } else {
-      const cell = this.notebook.createCell('ai', text);
-      this.notebook.cells.push(cell);
-      index = this.notebook.cells.length - 1;
-      this.notebook.select(index);
-      this.persistSoon();
-    }
-    this.inputHistory.resetNavigation();
-    this.refresh();
-    const request = this.acceptRun(index, true);
-    if (!request) {
-      this.pendingSendBackCells.set(text, this.notebook.cells[index].id);
-      return { status: 'inserted' };
-    }
-    this.pendingSendBackCells.delete(text);
-    return { status: 'sent', runId: request.id };
-  }
-
-  /**
-   * Resolve once the main session accepts ``runId``. Bounded so a dead socket
-   * leaves the delivery unproven (``unknown``) instead of hanging the panel.
-   */
-  private awaitSendBackAccepted(runId: string): Promise<boolean> {
-    if (this.session.acceptedTurnId === runId) return Promise.resolve(true);
-    return new Promise<boolean>(resolve => {
-      const timer = window.setTimeout(() => {
-        this.sendBackWaiters.delete(runId);
-        resolve(false);
-      }, SEND_BACK_ACCEPT_TIMEOUT_MS);
-      this.sendBackWaiters.set(runId, accepted => {
-        window.clearTimeout(timer);
-        this.sendBackWaiters.delete(runId);
-        resolve(accepted);
-      });
-    });
-  }
-
-  /** Flush the document so a delivered send-back cell is on disk. */
-  async flushSave(): Promise<void> {
-    await this.saveCoordinator.flush();
+    opened.document.open();
+    opened.document.write(html);
+    opened.document.close();
+    opened.focus();
+    // Wait for the copied JupyterLab stylesheets and fonts before opening the
+    // print dialog; printing too early produces an unstyled document.
+    let attempts = 0;
+    const printWhenReady = (): void => {
+      if (opened.closed) return;
+      attempts += 1;
+      if (opened.document.readyState !== 'complete' && attempts < 30) {
+        window.setTimeout(printWhenReady, 100);
+        return;
+      }
+      try {
+        opened.print();
+      } catch {
+        // Printing can be blocked by the browser; the preview remains open.
+      }
+    };
+    window.setTimeout(printWhenReady, 250);
   }
 
   private prepareRetry(cellId: string, turnId: string): void {
@@ -988,6 +1035,7 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
       return;
     }
     if (this.notebook.empty) return;
+    void this.ensureBrowserNotificationPermission();
     const source = this.notebook.current.source.trim();
     // Shell commands are resolved from the cell kind plus the `!` escape, the
     // same way `enqueueRun` resolves them, so a command cell is never treated
@@ -1228,10 +1276,29 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
     const cell = this.notebook.cells.find(
       candidate => candidate.id === request.cellId
     );
+    this.clearInterruptWatchdog();
     this.aiInterruptRequested = false;
     this.followState = syncFollowRequest(this.followState, null);
     this.refresh();
     this.persistNow();
+    if (this.archiveAfterCompaction) {
+      this.archiveAfterCompaction = false;
+      const archived = status === 'done' && this.notebook.resetForArchive();
+      if (archived) {
+        this.refresh();
+        this.persistNow();
+        this.notebookView.focusActive();
+      }
+      this.drainQueue();
+      this.status.setMessage(
+        archived
+          ? 'Archived: a fresh input row is ready; the compacted session continues.'
+          : status !== 'done'
+            ? 'Archive cancelled: compaction did not complete, so the cells were kept.'
+            : 'Archive paused: the notebook still owns a running cell.'
+      );
+      return;
+    }
     if (cell) this.notifyCellCompletion(cell);
     this.drainQueue();
   }
@@ -1250,7 +1317,7 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
       outcome.label
     }`;
     const cellId = cell.id;
-    Notification.emit(message, outcome.type, {
+    JupyterNotification.emit(message, outcome.type, {
       autoClose: 5000,
       actions: [
         {
@@ -1260,6 +1327,51 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
         }
       ]
     });
+    this.showBrowserNotification(message, cellId);
+  }
+
+  private browserNotificationsAvailable(): boolean {
+    return 'Notification' in window && window.isSecureContext;
+  }
+
+  /**
+   * Notification permission must be requested from a user gesture. Running a
+   * cell is that gesture; request once, then never prompt again.
+   */
+  private async ensureBrowserNotificationPermission(): Promise<void> {
+    if (this.notificationPermissionRequested) return;
+    this.notificationPermissionRequested = true;
+    if (!this.browserNotificationsAvailable()) return;
+    if (window.Notification.permission !== 'default') return;
+    try {
+      await window.Notification.requestPermission();
+    } catch {
+      // Permission can be unavailable in embedded or restricted browsers.
+    }
+  }
+
+  /**
+   * Show a native browser notification when the workspace tab is in the
+   * background. When it is visible, the in-app notification is already enough
+   * and a second OS notification would be redundant.
+   */
+  private showBrowserNotification(message: string, cellId: string): void {
+    if (!this.browserNotificationsAvailable()) return;
+    if (window.Notification.permission !== 'granted') return;
+    if (document.visibilityState === 'visible' && document.hasFocus()) return;
+    try {
+      const notification = new window.Notification('AI Terminal', {
+        body: message,
+        tag: `aiterminal-cell-${cellId}`
+      });
+      notification.onclick = () => {
+        window.focus();
+        this.revealCellFromNotification(cellId);
+        notification.close();
+      };
+    } catch {
+      // Notification construction can fail on platform/browser restrictions.
+    }
   }
 
   private revealCellFromNotification(cellId: string): void {
@@ -1268,18 +1380,57 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
     this.navigateToCell(cellId);
   }
 
+  /**
+   * Upload clipboard files next to the open .agentnb under `.resources/` and
+   * return workspace-root-relative paths for insertion into the prompt.
+   *
+   * Jupyter's contents API rejects hidden directories, so this goes through
+   * the extension's narrow upload endpoint instead.
+   */
+  private async uploadPastedFiles(files: File[]): Promise<string[]> {
+    const notebookPath = this.context?.path;
+    if (!notebookPath) {
+      throw new Error(
+        'Save this workspace as a notebook before pasting files.'
+      );
+    }
+    const settings = ServerConnection.makeSettings();
+    const url = URLExt.join(settings.baseUrl, 'aiterminal', 'resources');
+    const paths: string[] = [];
+    for (const file of files) {
+      const content = toBase64(new Uint8Array(await file.arrayBuffer()));
+      const response = await ServerConnection.makeRequest(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notebook: notebookPath,
+            name: clipboardFileName(file),
+            content
+          })
+        },
+        settings
+      );
+      if (!response.ok) {
+        throw new Error(
+          `Could not upload ${file.name || 'clipboard file'} (HTTP ${response.status}).`
+        );
+      }
+      const result = (await response.json()) as { path?: unknown };
+      if (typeof result.path !== 'string' || !result.path) {
+        throw new Error('The upload endpoint returned no resource path.');
+      }
+      paths.push(result.path);
+    }
+    return paths;
+  }
+
   private onSessionChange(): void {
     this.adoptServerTurn();
-    this.settleUnclaimedPendingCells();
+    this.settleUnclaimedCells();
     // Deliver a queued send-back as soon as the main session is idle again;
     // the panel only claims when its stored queue actually holds an entry.
-    if (!this.session.running) {
-      void this.btwPanel.deliverPending().catch(() => undefined);
-    }
-    const acceptedId = this.session.acceptedTurnId;
-    if (acceptedId) {
-      this.sendBackWaiters.get(acceptedId)?.(true);
-    }
     const request = this.notebook.activeRun;
     const requestAccepted = Boolean(
       request && this.session.acceptedTurnId === request.id
@@ -1304,14 +1455,25 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
         this.finishContextAcceptance(request);
       }
     }
-    const followOutput = request
-      ? shouldFollowUpdate(
-          this.followState,
-          request.id,
-          this.notebookView.isOutputTailNearViewport(request.cellId),
-          this.notebookView.isEditingAnotherCell(request.cellId)
-        )
-      : false;
+    // Only streamed assistant text may move the viewport. Tool/activity
+    // updates are evidence changes and must leave the user's scroll position
+    // exactly where it is.
+    const timeline = this.session.turn?.timeline;
+    const lastActivity = timeline?.[timeline.length - 1];
+    const blocks = this.session.blocks;
+    const lastBlock = blocks[blocks.length - 1];
+    const streamingText = lastActivity
+      ? lastActivity.kind === 'text'
+      : lastBlock?.kind === 'text';
+    const followOutput =
+      request && streamingText
+        ? shouldFollowUpdate(
+            this.followState,
+            request.id,
+            this.notebookView.isOutputTailNearViewport(request.cellId),
+            this.notebookView.isEditingAnotherCell(request.cellId)
+          )
+        : false;
     if (request) {
       const index = this.notebook.cells.findIndex(
         cell => cell.id === request.cellId
@@ -1378,9 +1540,9 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
     if (followOutput && request) {
       queueMicrotask(() => this.notebookView.revealOutputTail(request.cellId));
     }
-    if (this.notebook.activeRun) {
-      this.persistSoon();
-    }
+    // Do not write the 1+ MB document on every streamed delta. The terminal
+    // finishRun() persists the final turn, and a detached backend owns its own
+    // durable write while no browser is attached.
   }
 
   /**
@@ -1422,10 +1584,15 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
   }
 
   /**
-   * A ready handshake with no active server turn is proof that a restored
-   * pending cell is no longer executing. Settle it without touching blocks.
+   * A ready handshake with no active server turn is proof that a restored or
+   * leftover cell is no longer executing. Settle it without touching blocks.
+   *
+   * `running` is included on purpose: a persisted running cell is loaded as
+   * `pending`, but a tab that never reloaded keeps the in-memory `running`
+   * status after its turn ended. That zombie cell could not be stopped because
+   * the server had nothing to cancel.
    */
-  private settleUnclaimedPendingCells(): void {
+  private settleUnclaimedCells(): void {
     if (
       !this.session.serverStateKnown ||
       !this.session.connected ||
@@ -1434,11 +1601,17 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
     ) {
       return;
     }
+    const activeCellId = this.notebook.activeRun?.cellId ?? null;
     let changed = false;
     this.notebook.cells.forEach(cell => {
-      if (cell.status !== 'pending') return;
+      if (cell.status !== 'pending' && cell.status !== 'running') return;
+      // The run this page is driving is settled by its own terminal event.
+      if (cell.id === activeCellId) return;
       cell.status = 'interrupted';
-      if (cell.turn && cell.turn.status === 'pending') {
+      if (
+        cell.turn &&
+        (cell.turn.status === 'pending' || cell.turn.status === 'running')
+      ) {
         cell.turn = setTurnStatus(cell.turn, 'interrupted', cell.blocks);
       }
       changed = true;
@@ -1653,7 +1826,13 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
   }
 
   private refresh(): void {
+    const scrollTop = this.notebookView.node.scrollTop;
     this.notebookView.render(this.documentLoadErrorState !== null);
+    // Re-rendering activity evidence must not jump the list; only explicit
+    // navigation or a streamed text tail is allowed to change this position.
+    if (this.notebookView.node.scrollTop !== scrollTop) {
+      this.notebookView.node.scrollTop = scrollTop;
+    }
     if (!this.viewportCellId && !this.notebook.empty) {
       this.viewportCellId = this.notebook.current.id;
     }
@@ -1779,6 +1958,31 @@ export class AgentWorkspaceContent extends Panel implements AgentToolbarHost {
     this.notebook.setSource('/compact');
     this.refresh();
     this.runCell(false);
+  }
+
+  /**
+   * Archive: compact the runtime context, then remove every visible cell.
+   * The session binding is untouched, so the next cell continues the same
+   * (compacted) conversation.
+   */
+  private runArchive(): void {
+    if (this.documentLoadErrorState) {
+      this.reportDocumentLoadError();
+      return;
+    }
+    if (this.notebook.empty) {
+      this.status.setMessage('There are no cells to archive.');
+      return;
+    }
+    if (this.session.running || this.notebook.busy()) {
+      this.status.setMessage(
+        'Wait for the running turn to finish before archiving.'
+      );
+      return;
+    }
+    this.archiveAfterCompaction = true;
+    this.status.setMessage('Compacting the context before archiving...');
+    this.runCompact();
   }
 
   private startNewContext(): void {
@@ -2069,8 +2273,6 @@ const CELL_INPUT_MAX_HEIGHT = 320;
 // A send-back run is acknowledged as delivered only after the main session
 // accepts it. If no acceptance arrives in this window the delivery stays
 // unproven and the panel asks the user to confirm instead of retrying.
-const SEND_BACK_ACCEPT_TIMEOUT_MS = 15000;
-
 function editorLineHeight(editor: HTMLTextAreaElement): number {
   const style = getComputedStyle(editor);
   const lineHeight = Number.parseFloat(style.lineHeight);
@@ -2096,6 +2298,8 @@ export class CellView {
   private readonly editor: HTMLTextAreaElement;
   private readonly inputPrompt: HTMLDivElement;
   private readonly inputCollapser: HTMLDivElement;
+  private readonly uploadIndicator: HTMLDivElement;
+  private uploading = false;
   private readonly resizeObserver: ResizeObserver | null;
   private outputRow: HTMLDivElement | null = null;
   private outputPrompt: HTMLDivElement | null = null;
@@ -2145,6 +2349,7 @@ export class CellView {
       this.autoSizeEditor();
     });
     this.editor.addEventListener('keydown', event => this.onEditorKey(event));
+    this.editor.addEventListener('paste', event => this.onPaste(event));
     this.editor.addEventListener('blur', () => {
       this.handlers.onHistoryReset();
     });
@@ -2160,7 +2365,13 @@ export class CellView {
       this.handlers.onSelect(this.index);
     });
     inputRow.append(this.inputCollapser, this.inputPrompt, this.editor);
-    this.node.append(inputRow);
+    this.uploadIndicator = document.createElement('div');
+    this.uploadIndicator.className = 'jp-AgentWorkspace-uploadIndicator';
+    this.uploadIndicator.setAttribute('role', 'status');
+    this.uploadIndicator.setAttribute('aria-live', 'polite');
+    this.uploadIndicator.hidden = true;
+    this.uploadIndicator.textContent = 'Uploading…';
+    this.node.append(inputRow, this.uploadIndicator);
     this.resizeObserver =
       typeof ResizeObserver === 'undefined'
         ? null
@@ -2285,6 +2496,50 @@ export class CellView {
     }
   }
 
+  private onPaste(event: ClipboardEvent): void {
+    const files = clipboardFiles(event.clipboardData);
+    if (!files.length || !this.handlers.onPasteFiles) return;
+    // A file paste must never fall through to JupyterLab's generic upload/open
+    // path (which can open the binary as a text editor).
+    event.preventDefault();
+    if (this.uploading) return;
+    this.uploading = true;
+    this.uploadIndicator.hidden = false;
+    this.node.classList.add('is-uploading');
+    this.editor.setAttribute('aria-busy', 'true');
+    const selectionStart = this.editor.selectionStart;
+    const selectionEnd = this.editor.selectionEnd;
+    void this.handlers
+      .onPasteFiles(files)
+      .then(paths => {
+        if (!paths.length) return;
+        const text = paths.join('\n');
+        const before = this.editor.value.slice(0, selectionStart);
+        const needsNewline = before.length > 0 && !before.endsWith('\n');
+        this.editor.setRangeText(
+          `${needsNewline ? '\n' : ''}${text}`,
+          selectionStart,
+          selectionEnd,
+          'end'
+        );
+        this.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      })
+      .catch(error => {
+        const message =
+          error instanceof Error && error.message
+            ? error.message
+            : 'Clipboard upload failed.';
+        this.handlers.onPasteError?.(message);
+      })
+      .finally(() => {
+        this.uploading = false;
+        this.uploadIndicator.hidden = true;
+        this.node.classList.remove('is-uploading');
+        this.editor.removeAttribute('aria-busy');
+        if (!this.editor.readOnly) this.editor.focus({ preventScroll: true });
+      });
+  }
+
   private onEditorKey(event: KeyboardEvent): void {
     const action = mapHistoryKey(strokeFromEvent(event), {
       editable: !this.editor.readOnly,
@@ -2354,20 +2609,11 @@ export class CellView {
       this.outputBody,
       cell,
       this.handlers.rendermime,
-      this.turnRenderHandlers(cell)
+      this.turnRenderHandlers()
     );
   }
 
-  private turnRenderHandlers(cell: WorkspaceCell): TurnRenderHandlers {
-    // The BTW entry point mirrors the server's answer-card eligibility: a
-    // persisted turn with persisted answer text. Legacy cells (blocks only)
-    // keep Copy but must not offer a BTW panel that cannot be created.
-    const btwEligible = isAnswerCard({
-      id: cell.id,
-      kind: cell.kind,
-      turn: cell.turn,
-      blocks: cell.blocks
-    });
+  private turnRenderHandlers(): TurnRenderHandlers {
     return {
       onToggleTrace: turnId =>
         this.handlers.onToggleTurnTrace?.(this.id, turnId),
@@ -2378,9 +2624,7 @@ export class CellView {
       onRevealFailure: (turnId, activityId) =>
         this.handlers.onRevealTurnFailure?.(this.id, turnId, activityId),
       onRetry: turnId => this.handlers.onRetryTurn?.(this.id, turnId),
-      onBtw: btwEligible
-        ? turnId => this.handlers.onBtwTurn?.(this.id, turnId)
-        : undefined
+      onExportPdf: turnId => this.handlers.onExportPdf?.(this.id, turnId)
     };
   }
 
@@ -2455,9 +2699,11 @@ export interface StatusBarHandlers {
   onRetrySave: () => void;
   onSelectModel?: (value: string) => void;
   onCompact?: () => void;
+  onArchive?: () => void;
 }
 
 export class StatusBar extends Widget {
+  private hostedInGlobalBar = false;
   private readonly connection: HTMLSpanElement;
   /**
    * Kept for internal state/tests but never shown: the bottom context dropdown
@@ -2488,6 +2734,7 @@ export class StatusBar extends Widget {
   private readonly modelSelect: HTMLSelectElement;
   private readonly usage: HTMLSpanElement;
   private readonly compactButton: HTMLButtonElement;
+  private readonly archiveButton: HTMLButtonElement;
 
   constructor(
     private readonly handlers: StatusBarHandlers = {
@@ -2499,7 +2746,8 @@ export class StatusBar extends Widget {
       onRefreshConfiguration: () => undefined,
       onRetrySave: () => undefined,
       onSelectModel: () => undefined,
-      onCompact: () => undefined
+      onCompact: () => undefined,
+      onArchive: () => undefined
     }
   ) {
     super();
@@ -2527,6 +2775,9 @@ export class StatusBar extends Widget {
     });
     this.cwd = document.createElement('span');
     this.cwd.className = 'jp-AgentWorkspace-statusCwd';
+    // The working directory is always the notebook's folder; it only crowded
+    // the shared global status bar, so keep the element (state/tests) hidden.
+    this.cwd.hidden = true;
     this.overviewButton = document.createElement('button');
     this.overviewButton.type = 'button';
     this.overviewButton.className = 'jp-AgentWorkspace-statusOverview';
@@ -2558,6 +2809,8 @@ export class StatusBar extends Widget {
       this.handlers.onRetrySave();
     });
     this.saveGroup.append(this.saveStatus, this.retrySaveButton);
+    // Save progress and retry never render in the shared global status bar.
+    this.saveGroup.hidden = true;
 
     this.contextPopover = document.createElement('div');
     this.contextPopover.className = 'jp-AgentWorkspace-contextPopover';
@@ -2639,7 +2892,7 @@ export class StatusBar extends Widget {
       this.configurationDetails,
       this.historyChoice
     );
-    this.node.addEventListener('keydown', event => {
+    const onStatusKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || this.contextPopover.hidden) return;
       if (this.historyChoiceBusy) return;
       event.preventDefault();
@@ -2648,7 +2901,11 @@ export class StatusBar extends Widget {
         return;
       }
       this.setContextOpen(false);
-    });
+    };
+    this.node.addEventListener('keydown', onStatusKey);
+    // A floating popover lives under `document.body`; keep Escape working when
+    // focus is inside it.
+    this.contextPopover.addEventListener('keydown', onStatusKey);
     this.modelGroup = document.createElement('label');
     this.modelGroup.className = 'jp-AgentWorkspace-statusModel';
     const modelLabel = document.createElement('span');
@@ -2680,6 +2937,18 @@ export class StatusBar extends Widget {
       this.handlers.onCompact?.();
     });
 
+    this.archiveButton = document.createElement('button');
+    this.archiveButton.type = 'button';
+    this.archiveButton.className = 'jp-AgentWorkspace-statusArchive';
+    this.archiveButton.textContent = 'Archive';
+    this.archiveButton.title =
+      'Compact the context, then remove every cell; the session continues'; // eslint-disable-line jupyter/no-untranslated-string
+    this.archiveButton.hidden = true;
+    this.archiveButton.addEventListener('click', () => {
+      if (this.archiveButton.disabled) return;
+      this.handlers.onArchive?.();
+    });
+
     this.node.append(
       this.connection,
       this.contextButton,
@@ -2687,8 +2956,9 @@ export class StatusBar extends Widget {
       this.saveGroup,
       this.execution,
       this.usage,
-      this.compactButton,
       this.modelGroup,
+      this.compactButton,
+      this.archiveButton,
       this.contextPopover
     );
   }
@@ -2720,6 +2990,8 @@ export class StatusBar extends Widget {
     this.resetContextButton.disabled = state.activeRun !== null;
     this.overviewButton.textContent = overview.summaryLabel;
     this.saveStatus.textContent = state.saveLabel;
+    // Save progress is never shown in the shared global status bar.
+    this.saveGroup.hidden = true;
     this.saveGroup.classList.toggle('is-error', state.savePhase === 'error');
     this.saveGroup.classList.toggle(
       'is-saving',
@@ -2727,6 +2999,9 @@ export class StatusBar extends Widget {
     );
     this.retrySaveButton.hidden = !state.saveRetryAvailable;
     this.retrySaveButton.disabled = !state.saveRetryAvailable;
+    // The automatic "Ready"/"Running cell-N" label is redundant with the Cells
+    // themselves; only transient messages (setMessage) stay visible.
+    this.execution.dataset.kind = 'state';
     this.execution.textContent = state.executionLabel;
   }
 
@@ -2749,6 +3024,8 @@ export class StatusBar extends Widget {
       state.contextState !== 'connecting';
     this.compactButton.hidden = !compactAvailable;
     this.compactButton.disabled = !compactAvailable || state.activeRun !== null;
+    this.archiveButton.hidden = !compactAvailable;
+    this.archiveButton.disabled = !compactAvailable || state.activeRun !== null;
   }
 
   private syncModel(meta: StatusBarSessionMeta): void {
@@ -2799,6 +3076,7 @@ export class StatusBar extends Widget {
 
   setMessage(message: string): void {
     this.lastSyncKey = '';
+    this.execution.dataset.kind = 'message';
     this.execution.textContent = message;
   }
 
@@ -2825,6 +3103,15 @@ export class StatusBar extends Widget {
   containsFocus(): boolean {
     const active = document.activeElement;
     return active instanceof Node && this.node.contains(active);
+  }
+
+  /**
+   * Marks whether the plugin hosts this bar in JupyterLab's global status bar.
+   * The context popover must then float above the notebook instead of relying
+   * on tab-local stacking.
+   */
+  setHosted(hosted: boolean): void {
+    this.hostedInGlobalBar = hosted;
   }
 
   openHistoryChoice(
@@ -2873,8 +3160,40 @@ export class StatusBar extends Widget {
   }
 
   private setContextOpen(open: boolean): void {
+    if (open) {
+      // Hosted in JupyterLab's global status bar the popover would paint
+      // behind the notebook (dock order), so float it above the button.
+      if (this.hostedInGlobalBar) {
+        // The visible Context trigger is intentionally hidden, so anchor to
+        // the status bar itself; a hidden element reports a zero rect and
+        // would place the popover outside the viewport.
+        const rect = this.node.getBoundingClientRect();
+        const width = Math.min(360, window.innerWidth - 16);
+        const left = Math.max(
+          8,
+          Math.min(rect.left, window.innerWidth - width - 8)
+        );
+        this.contextPopover.classList.add('is-floating');
+        this.contextPopover.style.left = `${left}px`;
+        this.contextPopover.style.bottom = `${Math.max(
+          8,
+          window.innerHeight - rect.top + 6
+        )}px`;
+        document.body.append(this.contextPopover);
+      }
+    } else if (this.contextPopover.parentElement !== this.node) {
+      this.contextPopover.classList.remove('is-floating');
+      this.contextPopover.style.left = '';
+      this.contextPopover.style.bottom = '';
+      this.node.append(this.contextPopover);
+    }
     this.contextPopover.hidden = !open;
     this.contextButton.setAttribute('aria-expanded', String(open));
+  }
+
+  dispose(): void {
+    this.contextPopover.remove();
+    super.dispose();
   }
 }
 
@@ -3386,4 +3705,202 @@ export function renderBlock(
       break;
   }
   return node;
+}
+
+function escapePdfHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function pdfOutputText(cell: WorkspaceCell): string {
+  const turn = cell.turn;
+  if (!turn) return cell.output || '(no output)';
+  const parts: string[] = [];
+  if (turn.outcome) parts.push(turn.outcome);
+  turn.timeline.forEach(activity => {
+    if (activity.kind === 'tool') {
+      const input = formatToolInput(activity.name, activity.input);
+      parts.push(
+        `[${activity.status}] ${activity.name}${
+          input ? `\n${input}` : ''
+        }${activity.output ? `\n${activity.output}` : ''}`
+      );
+    } else if (
+      activity.kind === 'install' ||
+      activity.kind === 'denied' ||
+      activity.kind === 'error' ||
+      activity.kind === 'unknown'
+    ) {
+      parts.push(
+        `[${activity.status}] ${activity.title}${
+          activity.detail ? `\n${activity.detail}` : ''
+        }`
+      );
+    }
+  });
+  return parts.join('\n\n') || cell.output || '(no output)';
+}
+
+function printableOutputHtml(output: HTMLElement): string {
+  const clone = output.cloneNode(true) as HTMLElement;
+  clone
+    .querySelectorAll(
+      '.jp-AgentWorkspace-outcomeActions, .jp-AgentWorkspace-auditSummary'
+    )
+    .forEach(node => node.remove());
+  clone
+    .querySelectorAll('[data-copy-action="pdf"]')
+    .forEach(node => node.remove());
+  clone.querySelectorAll('script').forEach(node => node.remove());
+  return clone.innerHTML;
+}
+
+function pdfDocumentStyles(): string {
+  return Array.from(
+    document.querySelectorAll<HTMLLinkElement | HTMLStyleElement>(
+      'link[rel="stylesheet"], style'
+    )
+  )
+    .map(node => {
+      if (node instanceof HTMLLinkElement) {
+        return `<link rel="stylesheet" href="${escapePdfHtml(node.href)}">`;
+      }
+      return `<style>${node.textContent ?? ''}</style>`;
+    })
+    .join('\n');
+}
+
+function buildCellPdfHtml(
+  title: string,
+  outputHtml: string,
+  stylesHtml: string
+): string {
+  const base = escapePdfHtml(window.location.href);
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<base href="${base}">
+<title>${escapePdfHtml(title)}</title>
+${stylesHtml}
+<style>
+  @page { margin: 14mm; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #fff;
+    color: #111;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  .jp-AgentWorkspace-pdf {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    padding: 0;
+    background: #fff;
+  }
+  .jp-AgentWorkspace-pdf h2 {
+    margin: 20px 0 8px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid #d0d0d0;
+    font-size: 14px;
+  }
+  .jp-AgentWorkspace-pdf pre {
+    margin: 0;
+    padding: 10px;
+    border: 1px solid #ddd;
+    border-radius: 4px;
+    background: #f7f7f7;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .jp-AgentWorkspace-pdf .jp-AgentWorkspace-cellOutput {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0;
+    background: #fff;
+  }
+  .jp-AgentWorkspace-pdf .jp-AgentWorkspace-outcome {
+    padding: 0;
+    border: 0;
+    background: #fff;
+  }
+  .jp-AgentWorkspace-pdf .jp-AgentWorkspace-activityHeader,
+  .jp-AgentWorkspace-pdf .jp-AgentWorkspace-disclosure {
+    cursor: default;
+  }
+  .jp-AgentWorkspace-pdf .jp-AgentWorkspace-outcomeActions,
+  .jp-AgentWorkspace-pdf .jp-AgentWorkspace-runningIndicator {
+    display: none;
+  }
+  .jp-AgentWorkspace-pdf .jp-AgentWorkspace-outcomeBody img,
+  .jp-AgentWorkspace-pdf .jp-AgentWorkspace-outcomeBody svg,
+  .jp-AgentWorkspace-pdf .jp-AgentWorkspace-outcomeBody canvas {
+    max-width: 100%;
+    height: auto;
+  }
+</style>
+</head>
+<body class="jp-LabShell">
+<div class="jp-AgentWorkspace jp-AgentWorkspace-pdf">
+  <div class="jp-AgentWorkspace-cellOutput">${outputHtml}</div>
+</div>
+</body>
+</html>`;
+}
+
+function clipboardFiles(data: DataTransfer | null): File[] {
+  if (!data) return [];
+  const direct = Array.from(data.files ?? []);
+  if (direct.length) return direct;
+  return Array.from(data.items ?? [])
+    .filter(item => item.kind === 'file')
+    .map(item => item.getAsFile())
+    .filter((file): file is File => file !== null);
+}
+
+function clipboardFileName(file: File): string {
+  const fallbackExtension =
+    file.type === 'image/png'
+      ? '.png'
+      : file.type === 'image/jpeg'
+        ? '.jpg'
+        : file.type === 'image/gif'
+          ? '.gif'
+          : file.type === 'image/webp'
+            ? '.webp'
+            : '';
+  const rawName = (file.name || 'clipboard').trim() || 'clipboard';
+  let safeName = Array.from(rawName)
+    .filter(char => char.charCodeAt(0) >= 32)
+    .join('')
+    .replace(/[\\/:*?"<>|]/g, '-')
+    .replace(/^\.+/, '')
+    .slice(0, 120);
+  if (!safeName) safeName = 'clipboard';
+  if (!/\.[A-Za-z0-9]{1,12}$/.test(safeName)) {
+    safeName += fallbackExtension;
+  }
+  const stamp = new Date()
+    .toISOString()
+    .replace(/[-:TZ.]/g, '')
+    .slice(0, 14);
+  const random = Math.random().toString(36).slice(2, 8);
+  return `${stamp}-${random}-${safeName}`;
+}
+
+function toBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(
+      ...bytes.subarray(offset, offset + chunkSize)
+    );
+  }
+  return btoa(binary);
 }

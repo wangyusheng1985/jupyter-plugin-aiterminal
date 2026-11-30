@@ -65,6 +65,7 @@ class FakeTransport:
             str(kwargs.get("patch_path")),
         )
         self.requests: list[tuple[str, Any]] = []
+        self.request_kwargs: list[dict[str, Any]] = []
         self.notifications: list[tuple[str, Any]] = []
         self.listeners: dict[str, dict[str, Any]] = {}
         self.closed = False
@@ -78,8 +79,15 @@ class FakeTransport:
             raise self.start_error
         self.started = True
 
-    async def request(self, method: str, params: Any = None, timeout: float | None = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        params: Any = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> Any:
         self.requests.append((method, params))
+        self.request_kwargs.append(dict(kwargs))
         if method == "initialize":
             return {"protocolVersion": 1, "agentCapabilities": {}}
         if method == "session/new":
@@ -1060,6 +1068,52 @@ def test_resume_uses_fixed_params_and_existing_storage(
             assert "session/new" not in fake.request_methods()
         finally:
             await second.close()
+
+    _run(scenario)
+
+
+def test_prompt_waits_on_stream_activity_instead_of_a_total_deadline(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    async def scenario() -> None:
+        session, _ = _make_session(tmp_path, monkeypatch)
+        await session.start()
+        fake = FakeTransport.instances[-1]
+        try:
+            task = asyncio.create_task(session.prompt("do work", "run-1"))
+            await fake.prompt_started.wait()
+            fake.prompt_release.set()
+            assert await task == {"stopReason": "end_turn"}
+            assert fake.request_kwargs[-1] == {
+                "idle_timeout": 600.0,
+                "hard_timeout": 21600.0,
+            }
+        finally:
+            await session.close()
+
+    _run(scenario)
+
+
+def test_prompt_hard_timeout_can_be_disabled(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    async def scenario() -> None:
+        session, _ = _make_session(
+            tmp_path, monkeypatch, prompt_timeout=900.0, prompt_hard_timeout=None
+        )
+        await session.start()
+        fake = FakeTransport.instances[-1]
+        try:
+            task = asyncio.create_task(session.prompt("do work", "run-1"))
+            await fake.prompt_started.wait()
+            fake.prompt_release.set()
+            await task
+            assert fake.request_kwargs[-1] == {
+                "idle_timeout": 900.0,
+                "hard_timeout": None,
+            }
+        finally:
+            await session.close()
 
     _run(scenario)
 

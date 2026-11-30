@@ -39,23 +39,24 @@ export function presentTool(
     .join(' | ');
   const preview = makePreview(block.output, block.status === 'error');
 
-  switch (block.name) {
-    case 'Read': {
+  // DSH/ACP tool titles are lowercase; legacy Pi names were capitalized.
+  switch (block.name.toLowerCase()) {
+    case 'read': {
       const path = stringValue(input.file_path) || 'file';
       return {
         category: 'read',
-        title: `Read ${compactPath(path)}`,
+        title: `${block.name} ${compactPath(path)}`,
         detail: outputMeta,
         ...preview,
         change: null
       };
     }
-    case 'Glob': {
+    case 'glob': {
       const pattern = stringValue(input.pattern) || '*';
       const matches = nonEmptyLines(block.output).length;
       return {
         category: 'search',
-        title: `Glob ${truncate(pattern)}`,
+        title: `${block.name} ${truncate(pattern)}`,
         detail: [matches ? `${matches} files` : '', outputMeta]
           .filter(Boolean)
           .join(' | '),
@@ -63,13 +64,13 @@ export function presentTool(
         change: null
       };
     }
-    case 'Grep': {
+    case 'grep': {
       const pattern = stringValue(input.pattern) || '';
       const matches = nonEmptyLines(block.output);
       const files = countGrepFiles(matches);
       return {
         category: 'search',
-        title: `Grep ${truncate(pattern || 'pattern')}`,
+        title: `${block.name} ${truncate(pattern || 'pattern')}`,
         detail: [
           matches.length ? `${matches.length} matches` : '',
           files ? `${files} files` : '',
@@ -81,20 +82,20 @@ export function presentTool(
         change: null
       };
     }
-    case 'Bash': {
+    case 'bash': {
       const command =
         stringValue(input.command) ||
         (typeof block.input === 'string' ? block.input : '');
       return {
         category: 'shell',
-        title: `Bash ${truncate(firstLine(command) || 'command')}`,
+        title: `${block.name} ${truncate(firstLine(command) || 'command')}`,
         detail: outputMeta,
         ...preview,
         change: null
       };
     }
-    case 'Edit':
-    case 'Write': {
+    case 'edit':
+    case 'write': {
       const path = stringValue(input.file_path) || 'file';
       const change = {
         path,

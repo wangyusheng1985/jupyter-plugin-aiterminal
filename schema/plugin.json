@@ -8,7 +8,10 @@
       "type": "string",
       "title": "API Protocol",
       "description": "Wire protocol used to call the provider endpoint. Supported values: anthropic-messages and openai-completions.",
-      "enum": ["anthropic-messages", "openai-completions"],
+      "enum": [
+        "anthropic-messages",
+        "openai-completions"
+      ],
       "default": "anthropic-messages"
     },
     "baseUrl": {
@@ -31,6 +34,23 @@
       "title": "Additional Models",
       "description": "Optional extra model ids exposed in the status-bar model selector. The default model and these entries share the configured context window and output budget. Leave empty for a single model.",
       "default": []
+    },
+    "modelInputModalities": {
+      "type": "array",
+      "title": "Model Input Modalities",
+      "description": "Input modalities the configured models accept. Include \"image\" so the Agent may read images (read_image); leave it as [\"text\"] for text-only models.",
+      "default": [
+        "text",
+        "image"
+      ],
+      "items": {
+        "type": "string",
+        "enum": [
+          "text",
+          "image"
+        ]
+      },
+      "uniqueItems": true
     },
     "token": {
       "type": "string",

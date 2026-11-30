@@ -566,6 +566,7 @@ class DshAcpSession:
         on_notification: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
         request_timeout: float = 30.0,
         prompt_timeout: float = 600.0,
+        prompt_hard_timeout: float | None = 21600.0,
         permission_timeout: float = 300.0,
         cancel_settle_timeout: float = 10.0,
         startup_timeout: float = 10.0,
@@ -594,6 +595,11 @@ class DshAcpSession:
         self._on_notification = on_notification
         self._request_timeout = _positive("request_timeout", request_timeout)
         self._prompt_timeout = _positive("prompt_timeout", prompt_timeout)
+        self._prompt_hard_timeout = (
+            None
+            if prompt_hard_timeout is None
+            else _positive("prompt_hard_timeout", prompt_hard_timeout)
+        )
         self._permission_timeout = _positive("permission_timeout", permission_timeout)
         self._cancel_settle_timeout = _positive(
             "cancel_settle_timeout", cancel_settle_timeout
@@ -1050,13 +1056,18 @@ class DshAcpSession:
             self._prompt_done = done
             self._active_run_id = run
             try:
+                # The prompt response only arrives when the whole turn ends,
+                # so a fixed total deadline would kill long-but-active turns.
+                # Watch the stream instead: every ACP frame resets the idle
+                # timer; the hard limit is only a safety net.
                 return await self._transport.request(
                     "session/prompt",
                     {
                         "sessionId": self._session_id,
                         "prompt": [{"type": "text", "text": prompt}],
                     },
-                    timeout=self._prompt_timeout,
+                    idle_timeout=self._prompt_timeout,
+                    hard_timeout=self._prompt_hard_timeout,
                 )
             finally:
                 self._active_run_id = None

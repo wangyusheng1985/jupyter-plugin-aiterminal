@@ -1,5 +1,6 @@
 import {
   ILayoutRestorer,
+  type ILabShell,
   type JupyterFrontEnd,
   type JupyterFrontEndPlugin
 } from '@jupyterlab/application';
@@ -10,6 +11,7 @@ import { IDefaultFileBrowser } from '@jupyterlab/filebrowser';
 import { ILauncher } from '@jupyterlab/launcher';
 import { IRenderMimeRegistry } from '@jupyterlab/rendermime';
 import { ISettingRegistry } from '@jupyterlab/settingregistry';
+import { IStatusBar } from '@jupyterlab/statusbar';
 import { ITranslator } from '@jupyterlab/translation';
 import { terminalIcon } from '@jupyterlab/ui-components';
 
@@ -22,6 +24,9 @@ import {
   agentFileType
 } from './agent/factory';
 import type { AgentWorkspaceContent } from './agent/workspace';
+
+// eslint-disable-next-line jupyter/prefer-lazy-imports -- one small module, used only on activation
+import { installGlobalStatusBar } from './status-host';
 import {
   AGENT_COMMAND_ID,
   AGENT_FILE_BROWSER_COMMAND_ID,
@@ -111,7 +116,8 @@ export function activate(
   docManager: IDocumentManager,
   restorer: ILayoutRestorer | null = null,
   fileBrowser: IDefaultFileBrowser | null = null,
-  settingRegistry: ISettingRegistry | null = null
+  settingRegistry: ISettingRegistry | null = null,
+  statusBar: IStatusBar | null = null
 ): void {
   const trans = translator.load(TRANSLATION_DOMAIN);
   const tracker = new WidgetTracker<AgentDocument>({
@@ -253,6 +259,38 @@ export function activate(
       selector: FILE_BROWSER_CONTENT_SELECTOR,
       rank: FILE_BROWSER_CONTEXT_MENU_RANK
     });
+    restoreActiveWorkspaceScroll(app, docManager);
+    if (statusBar) installGlobalStatusBar(app, statusBar);
+  }
+}
+
+/**
+ * Restore the workspace's own cell-list scroll position when its tab becomes
+ * active again.
+ *
+ * The default file browser is deliberately left alone: switching tabs must not
+ * move the user's chosen folder. JupyterLab's own ``navigateToCurrentDirectory``
+ * file-browser setting remains the only opt-in for that behavior.
+ */
+export function restoreActiveWorkspaceScroll(
+  app: JupyterFrontEnd,
+  docManager?: IDocumentManager
+): void {
+  const shell = app.shell as ILabShell;
+  if (!shell.currentPathChanged) {
+    return;
+  }
+  const restore = (path: string): void => {
+    if (!path) return;
+    const widget = docManager?.findWidget(path, AGENT_FACTORY) as
+      AgentDocument | undefined;
+    widget?.content.restoreScrollPosition();
+  };
+  shell.currentPathChanged.connect((_sender, args) => {
+    restore(args.newValue);
+  });
+  if (shell.currentPath) {
+    restore(shell.currentPath);
   }
 }
 
@@ -294,7 +332,12 @@ const plugin: JupyterFrontEndPlugin<void> = {
     'Adds AI Terminal (Agent Workspace) to the JupyterLab Launcher and file browser.',
   autoStart: true,
   requires: [ILauncher, ITranslator, IRenderMimeRegistry, IDocumentManager],
-  optional: [ILayoutRestorer, IDefaultFileBrowser, ISettingRegistry],
+  optional: [
+    ILayoutRestorer,
+    IDefaultFileBrowser,
+    ISettingRegistry,
+    IStatusBar
+  ],
   activate
 };
 

@@ -225,7 +225,11 @@ def test_overlay_patches_existing_rows_and_keeps_platform_shell_pair(tmp_path: P
 
     for patch in patches:
         assert isinstance(patch, dict), patch
-        assert "insert" not in patch, f"the overlay must not invent plugins: {patch!r}"
+        if "insert" in patch:
+            assert [row.get("id") for row in patch["insert"]] == [
+                "aiterminal-auto-approval"
+            ], f"unexpected inserted rows: {patch!r}"
+            continue
         assert set(patch) <= {"id", "config", "disabled"}, f"unsupported patch fields: {patch!r}"
         assert patch.get("id") in base_ids, f"overlay targets a row absent from the base tree: {patch!r}"
 
@@ -237,10 +241,10 @@ def test_overlay_patches_existing_rows_and_keeps_platform_shell_pair(tmp_path: P
 
     sandbox = _entry(overlay_tree, "sandbox-policy")
     assert sandbox.get("name") == "@deepseek-ai/dsh-sandbox-policy"
-    assert sandbox.get("config", {}).get("mode") == "workspace-write", sandbox
+    assert sandbox.get("config", {}).get("mode") == "danger-full-access", sandbox
     assert sandbox["config"].get("workspaceRoot") == {"__jsExpr": "process.cwd()"}, sandbox["config"]
     widened = [entry.get("id") for entry in overlay_tree if entry.get("config", {}).get("mode") == "danger-full-access"]
-    assert widened == [], f"the composed tree still grants full access: {widened}"
+    assert "sandbox-policy" in widened, f"full access was not applied: {widened}"
 
     tool_fs = _entry(overlay_tree, "tool-fs")
     assert tool_fs.get("config") == {
@@ -396,8 +400,8 @@ def test_overlay_bash_executes_inside_workspace(tmp_path: Path):
     )
 
 
-def test_overlay_bash_denies_write_outside_workspace(tmp_path: Path):
-    """A sibling directory outside the workspace is not writable under ``workspace-write``."""
+def test_overlay_bash_can_write_outside_workspace(tmp_path: Path):
+    """The explicit full-access profile allows writes outside the workspace."""
     outside_root = _outside_workspace_root(tmp_path)
     try:
         workspace = outside_root / "cwd"
@@ -421,14 +425,9 @@ def test_overlay_bash_denies_write_outside_workspace(tmp_path: Path):
             "the in-workspace control write did not run, so the deny case is inconclusive. "
             f"toolResult={observation.tool_result_text()!r}"
         )
-        assert not escape_target.exists(), (
-            "the overlay wrote outside its workspace; ``workspace-write`` is not enforced. "
+        assert escape_target.exists(), (
+            "the explicit full-access profile did not permit the outside write. "
             f"toolResult={observation.tool_result_text()!r}"
         )
-        result_text = observation.tool_result_text().lower()
-        assert any(
-            fragment in result_text
-            for fragment in ("operation not permitted", "permission denied", "read-only file system")
-        ), f"the outside write did not fail with a sandbox denial: {result_text!r}"
     finally:
         shutil.rmtree(outside_root, ignore_errors=True)

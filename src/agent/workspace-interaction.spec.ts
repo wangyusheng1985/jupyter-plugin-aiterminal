@@ -244,6 +244,27 @@ describe('Workspace UI state', () => {
     ).toBe('Context: Resumed · 3 outside');
   });
 
+  it('keeps the stop control usable for a leftover running cell', () => {
+    const base = {
+      connected: true,
+      error: null,
+      cwd: '/work',
+      selectedCellId: 'cell-1',
+      queueCount: 0,
+      contextState: 'live' as const
+    };
+    // No active run, but a cell is still drawn as running: the stop control
+    // must stay enabled so the user can clear the zombie state.
+    expect(
+      workspaceUiState({ ...base, activeRun: null, unsettledCellCount: 1 })
+        .interruptAvailable
+    ).toBe(true);
+    expect(
+      workspaceUiState({ ...base, activeRun: null, unsettledCellCount: 0 })
+        .interruptAvailable
+    ).toBe(false);
+  });
+
   it.each([
     ['saved', 'Saved', false],
     ['pending', 'Saving…', false],

@@ -14,16 +14,11 @@ import {
 
 export interface TurnRenderHandlers {
   onToggleTrace: (turnId: string) => void;
-  /**
-   * Open the BTW side chat for this answer. Optional so existing renderer
-   * callers keep working; only terminal answers with copyable text pass it a
-   * button.
-   */
-  onBtw?: (turnId: string) => void;
   onToggleActivity: (turnId: string, activityId: string) => void;
   onToggleEvidence: (turnId: string, activityId: string) => void;
   onRevealFailure: (turnId: string, activityId: string) => void;
   onRetry: (turnId: string) => void;
+  onExportPdf?: (turnId: string) => void;
 }
 
 export interface TurnRenderOptions {
@@ -50,20 +45,46 @@ export function renderTurn(
       'This turn was running when the page reloaded. Waiting for the Agent server to confirm it…';
     root.append(notice);
   }
+  // The execution record sits above the answer: the user reads the audit trail
+  // first and the summary/result last, matching how the cell is reviewed.
+  if (turn.timeline.length) {
+    root.append(renderAuditSummary(turn, options));
+  }
   if (turn.outcome) {
     root.append(renderOutcome(turn, options));
+  } else if (turn.status === 'running' || turn.status === 'pending') {
+    const streaming = streamingTail(turn);
+    if (streaming) root.append(renderStreamingOutcome(streaming));
   }
   const terminalNotice = renderTerminalReasonNotice(turn);
   if (terminalNotice) {
     root.append(terminalNotice);
   }
-  if (turn.timeline.length) {
-    root.append(renderAuditSummary(turn, options));
-  }
   if (isRetryableTurn(turn)) {
     root.append(renderRetryControl(turn, options));
   }
   return root;
+}
+
+function streamingTail(turn: ChatTurn): string | null {
+  const last = turn.timeline[turn.timeline.length - 1];
+  if (!last || last.kind !== 'text' || !last.text) return null;
+  return last.text;
+}
+
+function renderStreamingOutcome(text: string): HTMLElement {
+  const section = document.createElement('section');
+  section.className =
+    'jp-AgentWorkspace-outcome jp-AgentWorkspace-streamingOutcome';
+  const body = document.createElement('div');
+  body.className = 'jp-AgentWorkspace-outcomeBody';
+  const stream = document.createElement('div');
+  stream.className = 'jp-AgentWorkspace-streamingText';
+  stream.style.whiteSpace = 'pre-wrap';
+  stream.textContent = text;
+  body.append(stream);
+  section.append(body);
+  return section;
 }
 
 function renderTerminalReasonNotice(turn: ChatTurn): HTMLElement | null {
@@ -202,32 +223,31 @@ function renderOutcomeCopyControl(
     });
   });
 
-  row.append(button, status);
-  const openBtw = options.handlers.onBtw;
-  if (
-    openBtw &&
-    turn.status !== 'running' &&
-    (turn.outcomeKind === 'result' || turn.outcomeKind === 'assistant')
-  ) {
-    const btw = document.createElement('button');
-    btw.type = 'button';
-    btw.className =
-      'jp-AgentWorkspace-turnControl jp-AgentWorkspace-outcomeBtwButton';
-    btw.dataset.turnControl = '';
-    btw.dataset.copyAction = 'btw';
-    btw.setAttribute('aria-label', 'BTW side chat for this answer'); // eslint-disable-line jupyter/no-untranslated-string
-    btw.textContent = 'BTW';
-    btw.addEventListener('mousedown', event => {
+  row.append(button);
+
+  const exportPdf = options.handlers.onExportPdf;
+  if (exportPdf) {
+    const pdf = document.createElement('button');
+    pdf.type = 'button';
+    pdf.className =
+      'jp-AgentWorkspace-turnControl jp-AgentWorkspace-outcomePdfButton';
+    pdf.dataset.turnControl = '';
+    pdf.dataset.copyAction = 'pdf';
+    pdf.setAttribute('aria-label', 'Export this cell to PDF'); // eslint-disable-line jupyter/no-untranslated-string
+    pdf.textContent = 'PDF';
+    pdf.addEventListener('mousedown', event => {
       event.preventDefault();
       event.stopPropagation();
     });
-    btw.addEventListener('click', event => {
+    pdf.addEventListener('click', event => {
       event.preventDefault();
       event.stopPropagation();
-      openBtw(turn.id);
+      exportPdf(turn.id);
     });
-    row.append(btw);
+    row.append(pdf);
   }
+
+  row.append(status);
   return row;
 }
 

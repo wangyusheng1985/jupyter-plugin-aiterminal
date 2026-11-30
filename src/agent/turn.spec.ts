@@ -54,6 +54,54 @@ describe('ChatTurn', () => {
     });
   });
 
+  it('settles stale running activities when the turn is terminal', () => {
+    const blocks: ChatBlock[] = [
+      { kind: 'thinking', id: 'th', status: 'started', text: 'reasoning' },
+      {
+        kind: 'tool',
+        id: 't1',
+        name: 'Bash',
+        input: { command: 'pwd' },
+        output: '/root\n',
+        status: 'running'
+      },
+      {
+        kind: 'install',
+        id: 'i1',
+        command: 'pip install x',
+        status: 'started',
+        detail: ''
+      }
+    ];
+    const turn = setTurnStatus(createTurn('run-1'), 'done', blocks);
+    expect(turn.timeline.map(activity => activity.status)).toEqual([
+      'finished',
+      'done',
+      'ok'
+    ]);
+  });
+
+  it('settles a thinking activity once another activity follows it', () => {
+    const blocks: ChatBlock[] = [
+      { kind: 'thinking', id: 'th', status: 'started', text: 'reasoning' },
+      {
+        kind: 'tool',
+        id: 't1',
+        name: 'Bash',
+        input: { command: 'pwd' },
+        output: '/root\n',
+        status: 'running'
+      },
+      { kind: 'text', id: 'text-1', text: 'answer' }
+    ];
+    const turn = setTurnStatus(createTurn('run-1'), 'running', blocks);
+    expect(turn.timeline.map(activity => activity.status)).toEqual([
+      'finished',
+      'done',
+      'done'
+    ]);
+  });
+
   it('uses the final tool preview when no assistant text exists', () => {
     const blocks: ChatBlock[] = [
       {

@@ -19,6 +19,10 @@ jest.mock('@jupyterlab/apputils', () => ({
     }
   }
 }));
+jest.mock('@jupyterlab/statusbar', () => ({
+  IStatusBar: Symbol('IStatusBar')
+}));
+
 jest.mock('@jupyterlab/settingregistry', () => ({
   ISettingRegistry: Symbol('ISettingRegistry')
 }));
@@ -98,7 +102,8 @@ import plugin, {
   PLUGIN_ID,
   ShutdownCoordinator,
   activate,
-  resolveFileBrowserCreationPath
+  resolveFileBrowserCreationPath,
+  restoreActiveWorkspaceScroll
 } from './index';
 import { ISettingRegistry } from '@jupyterlab/settingregistry';
 
@@ -122,6 +127,44 @@ function workspaceWidget(
 describe('jupyter-aiterminal launcher', () => {
   beforeEach(() => {
     window.sessionStorage.clear();
+  });
+
+  it('restores the workspace scroll without moving the file browser', async () => {
+    const connect = jest.fn();
+    const shell = {
+      currentPath: 'notes/old.ipynb',
+      currentPathChanged: { connect }
+    };
+    const restoreScrollPosition = jest.fn();
+    const docManager = {
+      findWidget: jest
+        .fn()
+        .mockReturnValue({ content: { restoreScrollPosition } })
+    };
+
+    // No file-browser argument exists: switching tabs must not cd() the
+    // browser to the active document's folder.
+    restoreActiveWorkspaceScroll({ shell } as never, docManager as never);
+
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(restoreScrollPosition).toHaveBeenCalledTimes(1);
+
+    const handler = connect.mock.calls[0][0] as (
+      sender: unknown,
+      args: { oldValue: string; newValue: string }
+    ) => void;
+    handler(null, {
+      oldValue: 'notes/old.ipynb',
+      newValue: 'other/file.ipynb'
+    });
+    expect(docManager.findWidget).toHaveBeenLastCalledWith(
+      'other/file.ipynb',
+      expect.anything()
+    );
+    expect(restoreScrollPosition).toHaveBeenCalledTimes(2);
+
+    handler(null, { oldValue: 'other/file.ipynb', newValue: '' });
+    expect(restoreScrollPosition).toHaveBeenCalledTimes(2);
   });
 
   it('registers AI Terminal only', () => {

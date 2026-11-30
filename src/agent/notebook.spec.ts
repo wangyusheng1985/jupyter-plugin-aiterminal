@@ -270,6 +270,23 @@ describe('WorkspaceNotebook', () => {
     expect(notebook.current.outputCollapsed).toBe(false);
   });
 
+  it('collapses and expands every output together', () => {
+    const notebook = new WorkspaceNotebook();
+    notebook.setSource('first');
+    notebook.appendCell();
+    notebook.setSource('second');
+    notebook.cells.forEach(cell => {
+      cell.output = 'result';
+    });
+
+    expect(notebook.setAllOutputCollapsed(true)).toBe(true);
+    expect(notebook.cells.every(cell => cell.outputCollapsed)).toBe(true);
+    expect(notebook.setAllOutputCollapsed(true)).toBe(false);
+
+    expect(notebook.setAllOutputCollapsed(false)).toBe(true);
+    expect(notebook.cells.every(cell => !cell.outputCollapsed)).toBe(true);
+  });
+
   it('does not reuse restored cell ids for new cells', () => {
     const notebook = new WorkspaceNotebook();
     notebook.cells[0].id = 'cell-9';
@@ -499,5 +516,47 @@ describe('WorkspaceNotebook', () => {
     freshNotebook.enqueueRun();
     freshNotebook.promoteNextRun();
     expect(freshNotebook.cells[0].executionCount).toBe(1);
+  });
+
+  it('clears every cell for an archive only when nothing is running', () => {
+    const notebook = new WorkspaceNotebook();
+    notebook.setSource('first');
+    notebook.appendCell();
+    notebook.setSource('second');
+
+    expect(notebook.clearCells()).toBe(true);
+    expect(notebook.cells).toEqual([]);
+    expect(notebook.empty).toBe(true);
+    expect(notebook.active).toBe(0);
+
+    const busy = new WorkspaceNotebook();
+    busy.current.status = 'running';
+    expect(busy.clearCells()).toBe(false);
+    expect(busy.cells).toHaveLength(1);
+  });
+
+  it('resets an archived notebook to cell-1 and execution count 1', () => {
+    const notebook = new WorkspaceNotebook();
+    notebook.setSource('first');
+    notebook.enqueueRun();
+    notebook.promoteNextRun();
+    notebook.finishRun('run-1', 'done');
+    notebook.appendCell();
+    notebook.setSource('second');
+    notebook.enqueueRun();
+    notebook.promoteNextRun();
+    expect(notebook.cells[1].executionCount).toBe(2);
+    notebook.finishRun('run-2', 'done');
+
+    expect(notebook.resetForArchive()).toBe(true);
+    expect(notebook.empty).toBe(false);
+    expect(notebook.cells).toHaveLength(1);
+    expect(notebook.cells[0].id).toBe('cell-1');
+    expect(notebook.cells[0].executionCount).toBeNull();
+
+    notebook.setSource('after archive');
+    notebook.enqueueRun();
+    notebook.promoteNextRun();
+    expect(notebook.cells[0].executionCount).toBe(1);
   });
 });

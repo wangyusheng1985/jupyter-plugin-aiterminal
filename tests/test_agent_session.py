@@ -82,6 +82,7 @@ class _FakeAcpSession:
         self.start_error: BaseException | None = None
         self.prompt_error: BaseException | None = None
         self.cancel_error: BaseException | None = None
+        self.cancel_result = True
         self.prompt_result = {"stopReason": "end_turn"}
         self.script: list[dict] = []
         self.permission_events: list[dict] = []
@@ -140,7 +141,7 @@ class _FakeAcpSession:
         self.cancels += 1
         if self.cancel_error is not None:
             raise self.cancel_error
-        return True
+        return self.cancel_result
 
     async def resolve_permission(self, request_id, decision, scope):
         self.resolutions.append((request_id, decision, dict(scope)))
@@ -458,6 +459,7 @@ def test_query_projects_acp_notifications_to_legacy_turn_events(
                         "sessionUpdate": "tool_call",
                         "toolCallId": "tool-1",
                         "title": "bash",
+                        "rawInput": {"command": "printf probe"},
                     },
                 },
             },
@@ -511,6 +513,8 @@ def test_query_projects_acp_notifications_to_legacy_turn_events(
     tool_start = next(event for event in events if event["type"] == "tool_start")
     assert tool_start["id"] == "tool-1"
     assert tool_start["name"] == "bash"
+    # The execution record must show what actually ran, not an empty object.
+    assert tool_start["input"] == {"command": "printf probe"}
     tool_end = next(event for event in events if event["type"] == "tool_end")
     assert tool_end["id"] == "tool-1"
     assert tool_end["output"] == "ok\n"
@@ -526,6 +530,63 @@ def test_query_projects_acp_notifications_to_legacy_turn_events(
         "sessionId": session.session_id,
         "turnId": "turn-1",
     }
+
+
+def test_tool_end_keeps_the_full_tool_output(tmp_path, monkeypatch):
+    monkeypatch.setenv("JUPYTER_DATA_DIR", str(tmp_path / "data"))
+    body = "line of install log output\n" * 500
+    created = []
+
+    def factory(**kwargs):
+        session = _FakeAcpSession(**kwargs)
+        session.script = [
+            {
+                "method": "session/update",
+                "params": {
+                    "sessionId": session.new_session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tool-long",
+                        "title": "bash",
+                        "rawInput": {"command": "cat big.log"},
+                    },
+                },
+            },
+            {
+                "method": "session/update",
+                "params": {
+                    "sessionId": session.new_session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tool-long",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "content",
+                                "content": {"type": "text", "text": body},
+                            }
+                        ],
+                    },
+                },
+            },
+        ]
+        created.append(session)
+        return session
+
+    _configure_fake_acp(monkeypatch, factory)
+
+    async def run():
+        events = []
+        session = AgentSession(str(tmp_path), _emit_to(events))
+        await session.query("hello", "turn-1")
+        return events
+
+    events = asyncio.run(run())
+
+    tool_end = next(event for event in events if event["type"] == "tool_end")
+    assert tool_end["output"] == body
+    assert tool_end["lineCount"] == 500
+    assert tool_end["byteCount"] == len(body.encode("utf-8"))
 
 
 def test_query_reports_cancelled_prompt_as_error_result(tmp_path, monkeypatch):
@@ -955,6 +1016,70 @@ def test_start_error_redacts_token(tmp_path, monkeypatch):
     message = events[0]["message"]
     assert "secret-token" not in message
     assert "[redacted]" in message
+
+
+def test_interrupt_settles_the_view_when_nothing_is_in_flight(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("JUPYTER_DATA_DIR", str(tmp_path / "data"))
+
+    def factory(**kwargs):
+        session = _FakeAcpSession(**kwargs)
+        # ACP had no prompt to cancel, so no runtime terminal event will follow.
+        session.cancel_result = False
+        return session
+
+    _configure_fake_acp(monkeypatch, factory)
+
+    async def run():
+        events = []
+        session = AgentSession(str(tmp_path), _emit_to(events))
+        await session.start()
+        await session.interrupt()
+        return session, events
+
+    session, events = asyncio.run(run())
+
+    settled = [event for event in events if event["type"] == "interrupt_settled"]
+    assert len(settled) == 1
+    assert session.is_running is False
+    assert session._active_turn_id is None
+
+
+def test_interrupt_without_any_acp_session_still_settles(tmp_path, monkeypatch):
+    monkeypatch.setenv("JUPYTER_DATA_DIR", str(tmp_path / "data"))
+    events = []
+    session = AgentSession(str(tmp_path), _emit_to(events))
+    session._active_turn_id = "turn-stale"
+
+    asyncio.run(session.interrupt())
+
+    assert [event["type"] for event in events] == ["interrupt_settled"]
+    assert events[0]["turnId"] == "turn-stale"
+
+
+def test_emit_reaches_every_attached_sink(tmp_path):
+    first: list[dict] = []
+    second: list[dict] = []
+
+    async def first_emit(event):
+        first.append(event)
+
+    async def second_emit(event):
+        second.append(event)
+
+    session = AgentSession(str(tmp_path), first_emit)
+    session.add_emit_sink(second_emit)
+
+    asyncio.run(session._emit_event({"type": "result", "text": "", "isError": False}))
+    asyncio.run(session._emit_event({"type": "result", "text": "", "isError": False}))
+    assert len(first) == 2
+    assert len(second) == 2
+
+    session.remove_emit_sink(second_emit)
+    asyncio.run(session._emit_event({"type": "result", "text": "", "isError": False}))
+    assert len(first) == 3
+    assert len(second) == 2
 
 
 def test_interrupt_reports_transport_exception(tmp_path, monkeypatch):

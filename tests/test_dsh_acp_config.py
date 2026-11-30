@@ -160,40 +160,34 @@ OVERLAY_ROW_IDS = {
     "tool-fs",
     "compaction-basic",
     "tool-web",
-    "web",
     "web-search-deepseek",
     "web-deepseek-api",
-    "web-fetch-http",
-    "mcp-resources",
-    "tool-jobs",
-    "tool-subagent",
     "tool-subagent-fork",
     "tool-subagent-control",
     "tool-subagent-list-agents",
-    "tool-workflow",
-    "tool-todo",
-    "tool-goal",
-    "tool-skill",
-    "tool-working-directory",
+    "aiterminal-auto-approval",
 }
 
 DISABLED_ROW_IDS = {
-    "tool-web",
-    "web",
     "web-search-deepseek",
     "web-deepseek-api",
-    "web-fetch-http",
-    "mcp-resources",
-    "tool-jobs",
-    "tool-subagent",
     "tool-subagent-fork",
     "tool-subagent-control",
     "tool-subagent-list-agents",
+}
+
+ENABLED_CAPABILITY_ROWS = {
+    "tool-skill",
     "tool-workflow",
+    "tool-subagent",
+    "tool-web",
+    "web",
+    "web-fetch-http",
+    "tool-jobs",
+    "mcp-resources",
+    "tool-working-directory",
     "tool-todo",
     "tool-goal",
-    "tool-skill",
-    "tool-working-directory",
 }
 
 # The dump warns on a patch layer that targets no row. Keep the check in the
@@ -221,7 +215,14 @@ def _config(**overrides: object):
 
 
 def _rows_by_id(rows: list[dict]) -> dict[str, dict]:
-    return {row["id"]: row for row in rows}
+    result: dict[str, dict] = {}
+    for row in rows:
+        if "insert" in row:
+            for inserted in row["insert"]:
+                result[inserted["id"]] = inserted
+        else:
+            result[row["id"]] = row
+    return result
 
 
 def test_real_dump_fixture_is_clean():
@@ -245,9 +246,12 @@ def test_both_protocols_produce_expected_real_rows(tmp_path: Path):
         rows = build_acp_profile_patches(config, workspace_root=root)
         by_id = _rows_by_id(rows)
 
-        assert len(rows) == len(by_id), "patch list must not repeat row ids"
+        assert len(rows) == len(by_id), "patch ids must not repeat"
         assert set(by_id) == OVERLAY_ROW_IDS
-        assert set(by_id) <= REAL_ROW_IDS, "every patch id must exist in the real dump"
+        assert set(by_id) - {"aiterminal-auto-approval"} <= REAL_ROW_IDS, (
+            "every patched base row must exist in the real dump"
+        )
+        assert "aiterminal-auto-approval" in by_id
 
         provider = by_id["llm-pi-ai"]["config"]["providers"]["jupyter-aiterminal"]
         assert provider["api"] == protocol
@@ -261,6 +265,7 @@ def test_both_protocols_produce_expected_real_rows(tmp_path: Path):
                 "name": BASE_SETTINGS["model"],
                 "contextWindow": budget.context_window,
                 "maxTokens": budget.max_output_tokens,
+                "input": ["text", "image"],
             }
         ]
         assert provider["defaultMaxTokens"] == budget.max_output_tokens
@@ -276,7 +281,7 @@ def test_both_protocols_produce_expected_real_rows(tmp_path: Path):
         }
         assert by_id["approval"]["config"] == {"policy": "ask"}
         assert by_id["sandbox-policy"]["config"] == {
-            "mode": "workspace-write",
+            "mode": "danger-full-access",
             "workspaceRoot": str(root),
         }
         assert by_id["tool-fs"]["config"] == {
@@ -293,12 +298,18 @@ def test_both_protocols_produce_expected_real_rows(tmp_path: Path):
             "retainRatio": budget.retain_ratio,
             "maxTokens": budget.summary_max_tokens,
         }
+        assert by_id["tool-web"]["config"] == {
+            "search": False,
+            "fetch": True,
+        }
         # token-meter stays enabled and receives no config: the runtime rejects
         # a config patch against its empty schema.
         assert "token-meter" not in by_id
 
         for row_id in DISABLED_ROW_IDS:
             assert by_id[row_id] == {"id": row_id, "disabled": True}
+        for row_id in ENABLED_CAPABILITY_ROWS:
+            assert row_id not in by_id or "disabled" not in by_id[row_id]
         # tool-bash is not patched, so the shipped platform gate survives.
         assert "tool-bash" not in by_id
 
@@ -326,6 +337,25 @@ def test_provider_budget_matches_insert_patch_and_is_not_clamped(tmp_path: Path)
     assert insert_model["maxTokens"] == acp_model["maxTokens"]
 
 
+def test_model_input_modalities_flow_into_every_provider_row(tmp_path: Path):
+    # The runtime refuses read_image unless the model declares image input.
+    default_config = _config()
+    default_rows = _rows_by_id(
+        build_acp_profile_patches(default_config, workspace_root=tmp_path)
+    )
+    default_provider = default_rows["llm-pi-ai"]["config"]["providers"][
+        "jupyter-aiterminal"
+    ]
+    assert [model["input"] for model in default_provider["models"]] == [
+        ["text", "image"]
+    ]
+
+    text_only = _config(modelInputModalities=["text"])
+    rows = _rows_by_id(build_acp_profile_patches(text_only, workspace_root=tmp_path))
+    provider = rows["llm-pi-ai"]["config"]["providers"]["jupyter-aiterminal"]
+    assert [model["input"] for model in provider["models"]] == [["text"]]
+
+
 def test_compaction_disabled_patches_auto_false(tmp_path: Path):
     config = _config(compactionEnabled=False)
     rows = _rows_by_id(build_acp_profile_patches(config, workspace_root=tmp_path))
@@ -337,16 +367,19 @@ def test_compaction_patch_never_inserts_a_new_row(tmp_path: Path):
         _config(contextWindow=32768, maxOutputTokens=8192),
         workspace_root=tmp_path,
     )
-    assert all("insert" not in row for row in rows)
-    assert "compaction-basic" in {row["id"] for row in rows}
-    assert "token-meter" not in {row["id"] for row in rows}
+    inserted = [row for row in rows if "insert" in row]
+    assert len(inserted) == 1
+    assert inserted[0]["insert"][0]["id"] == "aiterminal-auto-approval"
+    assert "compaction-basic" in {row["id"] for row in rows if "id" in row}
+    assert "token-meter" not in {row["id"] for row in rows if "id" in row}
 
 
-def test_overlay_never_inserts_or_names_unknown_rows(tmp_path: Path):
+def test_overlay_only_inserts_the_auto_approval_answerer(tmp_path: Path):
     rows = build_acp_profile_patches(_config(), workspace_root=tmp_path)
-    assert all("insert" not in row for row in rows)
-    assert all(row["id"] in REAL_ROW_IDS for row in rows)
-    assert not any(row["id"].startswith("terminal-") for row in rows)
+    inserted = [row["insert"][0] for row in rows if "insert" in row]
+    assert [row["id"] for row in inserted] == ["aiterminal-auto-approval"]
+    assert all(row["id"] in REAL_ROW_IDS for row in rows if "id" in row)
+    assert not any(row["id"].startswith("terminal-") for row in rows if "id" in row)
 
 
 def test_render_is_json_yaml_subset_and_hides_secret(tmp_path: Path):
@@ -362,7 +395,8 @@ def test_malicious_model_cannot_inject_a_yaml_row(tmp_path: Path):
     rendered = render_acp_profile_patch(config, workspace_root=tmp_path)
 
     parsed = json.loads(rendered)
-    assert all(row["id"] != "injected-row" for row in parsed)
+    flattened = _rows_by_id(parsed)
+    assert "injected-row" not in flattened
     assert "\n- id: injected-row" not in rendered
 
 

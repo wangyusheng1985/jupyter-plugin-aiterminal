@@ -138,6 +138,37 @@ describe('CellNavigatorView', () => {
     navigator.dispose();
   });
 
+  it('shrinks all markers to fit the rail without a scrollbar', () => {
+    const navigator = new CellNavigatorView({ onActivate: jest.fn() });
+    const rail = navigator.node.querySelector<HTMLElement>(
+      '.jp-AgentWorkspace-navigatorRail'
+    )!;
+    Object.defineProperty(rail, 'clientHeight', {
+      configurable: true,
+      value: 200
+    });
+    const many = Array.from({ length: 40 }, (_, index) => ({
+      ...createWorkspaceCell(),
+      id: `cell-${index}`,
+      source: `source-${index}`,
+      status: 'done' as const,
+      executionCount: index + 1
+    }));
+
+    navigator.render(navigationEntries(many, 0), 'cell-0');
+
+    const itemHeight = Number.parseFloat(
+      rail.style.getPropertyValue('--jp-AgentWorkspace-navigatorItemHeight')
+    );
+    expect(itemHeight).toBeGreaterThanOrEqual(2);
+    expect(itemHeight).toBeLessThan(24);
+    expect(rail.classList.contains('is-dense')).toBe(true);
+    expect(
+      navigator.node.querySelectorAll('.jp-AgentWorkspace-navigatorItem')
+    ).toHaveLength(40);
+    navigator.dispose();
+  });
+
   it('exposes every entry through the compact history control', () => {
     const onActivate = jest.fn();
     const navigator = new CellNavigatorView({ onActivate });

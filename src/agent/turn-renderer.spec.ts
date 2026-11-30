@@ -52,7 +52,7 @@ function toolBlock(
 }
 
 describe('renderTurn', () => {
-  it('renders one unframed outcome followed by the collapsed audit summary', () => {
+  it('renders the collapsed audit summary above the outcome', () => {
     const turn = completedTurn([
       {
         kind: 'text',
@@ -63,7 +63,10 @@ describe('renderTurn', () => {
     ]);
     const node = renderTurn(turn, { handlers: handlers() });
 
-    expect(node.firstElementChild?.className).toBe('jp-AgentWorkspace-outcome');
+    expect(Array.from(node.children).map(child => child.className)).toEqual([
+      'jp-AgentWorkspace-auditSummary',
+      'jp-AgentWorkspace-outcome'
+    ]);
     expect(
       node.querySelector('.jp-AgentWorkspace-outcomeBody')?.textContent
     ).toContain('Finished the requested task.');
@@ -736,6 +739,21 @@ describe('streaming text rendering', () => {
     expect(renderMarkdown).not.toHaveBeenCalled();
   });
 
+  it('streams partial text in the main outcome without expanding trace', () => {
+    const turn = deriveTurn(createTurn('run-1'), [
+      { kind: 'text', id: 'text-1', text: 'Hello main stream' }
+    ]);
+    const node = renderTurn(turn, {
+      rendermime: {} as IRenderMimeRegistry,
+      handlers: handlers()
+    });
+    const stream = node.querySelector<HTMLElement>(
+      '.jp-AgentWorkspace-streamingOutcome .jp-AgentWorkspace-streamingText'
+    );
+    expect(stream?.textContent).toBe('Hello main stream');
+    expect(renderMarkdown).not.toHaveBeenCalled();
+  });
+
   it('grows across deltas without duplicating the full text', () => {
     const first = toggleTrace(
       deriveTurn(createTurn('run-1'), [
@@ -980,6 +998,21 @@ describe('outcome Markdown copy', () => {
     node.remove();
   });
 
+  it('offers a PDF export control after Copy', () => {
+    const onExportPdf = jest.fn();
+    const node = renderTurn(resultTurn(markdown), {
+      handlers: { ...handlers(), onExportPdf }
+    });
+    const actions = node.querySelector('.jp-AgentWorkspace-outcomeActions');
+    const buttons = Array.from(
+      actions?.querySelectorAll<HTMLButtonElement>('button') ?? []
+    );
+    expect(buttons.map(button => button.textContent)).toEqual(['Copy', 'PDF']);
+    buttons[1].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(onExportPdf).toHaveBeenCalledWith('run-copy');
+    node.remove();
+  });
+
   it('does not copy the DOM when the cell is collapsed', async () => {
     const writeText = jest.fn().mockResolvedValue(undefined);
     Object.assign(navigator, { clipboard: { writeText } });
@@ -1083,56 +1116,5 @@ describe('outcome Markdown copy', () => {
     expect(writeText).toHaveBeenCalledTimes(2);
     expect(writeText).toHaveBeenNthCalledWith(2, markdown);
     node.remove();
-  });
-});
-
-describe('BTW entry point', () => {
-  function handlersWithBtw() {
-    return {
-      onToggleTrace: jest.fn(),
-      onToggleActivity: jest.fn(),
-      onToggleEvidence: jest.fn(),
-      onRevealFailure: jest.fn(),
-      onRetry: jest.fn(),
-      onBtw: jest.fn()
-    };
-  }
-
-  it('places a BTW control after Copy on a finished answer', () => {
-    const turn = completedTurn([
-      { kind: 'text', id: 'text-1', text: 'Finished.' }
-    ]);
-    const onBtw = jest.fn();
-    const node = renderTurn(turn, {
-      handlers: { ...handlersWithBtw(), onBtw }
-    });
-    const actions = node.querySelector('.jp-AgentWorkspace-outcomeActions');
-    const buttons = Array.from(
-      actions?.querySelectorAll<HTMLButtonElement>('button') ?? []
-    );
-    expect(buttons.map(button => button.textContent)).toEqual(['Copy', 'BTW']);
-    buttons[1].click();
-    expect(onBtw).toHaveBeenCalledWith(turn.id);
-  });
-
-  it('does not offer BTW for a running turn', () => {
-    const turn = createTurn('run-running');
-    const node = renderTurn(turn, { handlers: handlersWithBtw() });
-    expect(
-      node.querySelector('.jp-AgentWorkspace-outcomeBtwButton')
-    ).toBeNull();
-  });
-
-  it('keeps Copy working without a BTW handler', () => {
-    const turn = completedTurn([
-      { kind: 'text', id: 'text-1', text: 'Finished.' }
-    ]);
-    const node = renderTurn(turn, { handlers: handlers() });
-    expect(
-      node.querySelector('.jp-AgentWorkspace-outcomeCopyButton')
-    ).not.toBeNull();
-    expect(
-      node.querySelector('.jp-AgentWorkspace-outcomeBtwButton')
-    ).toBeNull();
   });
 });

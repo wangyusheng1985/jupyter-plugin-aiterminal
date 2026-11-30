@@ -247,6 +247,42 @@ export class WorkspaceNotebook {
     return true;
   }
 
+  /**
+   * Remove every cell after an archive. Refuses while a run still owns a cell
+   * so a terminal run event can never target a deleted cell.
+   */
+  clearCells(): boolean {
+    if (
+      this.activeRequest ||
+      this.cells.some(
+        cell => cell.status === 'running' || cell.status === 'pending'
+      )
+    ) {
+      return false;
+    }
+    this.runQueue = [];
+    this.cells = [];
+    this.active = 0;
+    this.mode = 'edit';
+    this.explicitDraftKinds.clear();
+    return true;
+  }
+
+  /**
+   * Reset the notebook after an archive: no cells, counters back to zero, and
+   * one fresh input row — exactly what a brand-new tab shows. The session
+   * binding and its generation are deliberately kept, so the next prompt
+   * continues the compacted conversation.
+   */
+  resetForArchive(): boolean {
+    if (!this.clearCells()) return false;
+    this.cellCounter = 0;
+    this.executionCounter = 0;
+    this.agentContextBridges = [];
+    this.appendCell();
+    return true;
+  }
+
   appendCell(): WorkspaceCell {
     const cell = this.createCell();
     this.cells.push(cell);
@@ -474,6 +510,16 @@ export class WorkspaceNotebook {
     const cell = this.cells[index];
     if (!cell) return;
     cell.outputCollapsed = !cell.outputCollapsed;
+  }
+
+  setAllOutputCollapsed(collapsed: boolean): boolean {
+    let changed = false;
+    this.cells.forEach(cell => {
+      if (cell.outputCollapsed === collapsed) return;
+      cell.outputCollapsed = collapsed;
+      changed = true;
+    });
+    return changed;
   }
 
   ensureTrailingInput(): WorkspaceCell {

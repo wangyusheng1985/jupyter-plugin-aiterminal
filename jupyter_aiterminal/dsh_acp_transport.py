@@ -45,6 +45,7 @@ import inspect
 import json
 import os
 import re
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
@@ -165,6 +166,10 @@ class DshAcpTransport:
 
         self._proc: asyncio.subprocess.Process | None = None
         self._pending: dict[int | str, asyncio.Future[Any]] = {}
+        # Monotonic time of the last inbound JSON-RPC frame. Prompt waits use it
+        # as a liveness signal: a turn that keeps streaming notifications is
+        # alive even when it runs far longer than one hard deadline.
+        self._last_frame_at: float | None = None
         self._next_id = 1
         self._write_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
@@ -400,16 +405,40 @@ class DshAcpTransport:
         method: str,
         params: Any = None,
         timeout: float | None = None,
+        *,
+        idle_timeout: float | None = None,
+        hard_timeout: float | None = None,
     ) -> Any:
-        """Send one request and wait for its correlated result or error."""
+        """Send one request and wait for its correlated result or error.
+
+        Two wait modes exist:
+
+        * ``timeout`` is a single hard deadline (default 30s), used by short
+          control requests.
+        * ``idle_timeout``/``hard_timeout`` watch the stream instead. Any
+          inbound JSON-RPC frame resets the idle timer, so a long turn that
+          keeps emitting notifications is never mistaken for a hang;
+          ``hard_timeout`` is only a safety net.
+        """
         self._require_running()
         if not isinstance(method, str) or not method:
             raise DshAcpError("request method must be a non-empty string")
-        effective_timeout = (
-            self._default_request_timeout
-            if timeout is None
-            else self._positive("timeout", timeout)
-        )
+        if idle_timeout is None and hard_timeout is None:
+            effective_timeout = (
+                self._default_request_timeout
+                if timeout is None
+                else self._positive("timeout", timeout)
+            )
+        else:
+            if timeout is not None:
+                raise DshAcpError(
+                    "timeout cannot be combined with idle_timeout/hard_timeout"
+                )
+            effective_timeout = 0.0
+            if idle_timeout is not None:
+                idle_timeout = self._positive("idle_timeout", idle_timeout)
+            if hard_timeout is not None:
+                hard_timeout = self._positive("hard_timeout", hard_timeout)
         request_id = self._next_id
         self._next_id += 1
         loop = asyncio.get_running_loop()
@@ -424,16 +453,70 @@ class DshAcpTransport:
             self._pending.pop(request_id, None)
             raise
         try:
-            return await asyncio.wait_for(future, effective_timeout)
-        except asyncio.TimeoutError as exc:
-            self._pending.pop(request_id, None)
-            raise DshAcpError(
-                f"ACP request {method!r} (id={request_id}) timed out after "
-                f"{effective_timeout}s"
-            ) from exc
+            if idle_timeout is None and hard_timeout is None:
+                try:
+                    return await asyncio.wait_for(future, effective_timeout)
+                except asyncio.TimeoutError as exc:
+                    self._pending.pop(request_id, None)
+                    raise DshAcpError(
+                        f"ACP request {method!r} (id={request_id}) timed out "
+                        f"after {effective_timeout}s"
+                    ) from exc
+            return await self._await_with_activity(
+                future,
+                method=method,
+                request_id=request_id,
+                idle_timeout=idle_timeout,
+                hard_timeout=hard_timeout,
+            )
         except asyncio.CancelledError:
             self._pending.pop(request_id, None)
             raise
+
+    async def _await_with_activity(
+        self,
+        future: asyncio.Future[Any],
+        *,
+        method: str,
+        request_id: int,
+        idle_timeout: float | None,
+        hard_timeout: float | None,
+    ) -> Any:
+        """Await one response, failing only when the stream goes silent."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        last_activity = max(
+            started, self._last_frame_at if self._last_frame_at is not None else 0.0
+        )
+        deadline = started + hard_timeout if hard_timeout is not None else None
+        while True:
+            now = loop.time()
+            if self._last_frame_at is not None:
+                last_activity = max(last_activity, self._last_frame_at)
+            waits = []
+            if idle_timeout is not None:
+                waits.append(last_activity + idle_timeout - now)
+            if deadline is not None:
+                waits.append(deadline - now)
+            wait = min(waits) if waits else None
+            if wait is not None and wait <= 0:
+                self._pending.pop(request_id, None)
+                if deadline is not None and now >= deadline:
+                    raise DshAcpError(
+                        f"ACP request {method!r} (id={request_id}) reached the "
+                        f"{hard_timeout}s hard limit"
+                    )
+                raise DshAcpError(
+                    f"ACP request {method!r} (id={request_id}) made no progress "
+                    f"for {idle_timeout}s (idle timeout)"
+                )
+            try:
+                return await asyncio.wait_for(
+                    asyncio.shield(future), wait if wait is not None else None
+                )
+            except asyncio.TimeoutError:
+                # Re-evaluate: the wait may have ended because a frame arrived.
+                continue
 
     def add_listener(
         self,
@@ -547,6 +630,7 @@ class DshAcpTransport:
     def _handle_stdout_line(self, text: str) -> None:
         if not text.strip():
             return
+        self._last_frame_at = time.monotonic()
         try:
             message = json.loads(text)
         except json.JSONDecodeError as exc:

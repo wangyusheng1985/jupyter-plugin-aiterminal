@@ -20,6 +20,10 @@ export interface NavigatorRuntime {
   ) => ResizeObserver | null;
 }
 
+const NAVIGATOR_MAX_ITEM_HEIGHT = 24;
+const NAVIGATOR_MIN_ITEM_HEIGHT = 2;
+const NAVIGATOR_VERTICAL_PADDING = 16;
+
 function browserRuntime(): NavigatorRuntime {
   return {
     requestFrame: callback => window.requestAnimationFrame(callback),
@@ -123,6 +127,7 @@ export class CellNavigatorView extends Widget {
     );
     this.resizeObserver = this.runtime.createResizeObserver(() => {
       this.geometryDirty = true;
+      this.syncDensity();
     });
     this.resizeObserver?.observe(this.rail);
   }
@@ -156,9 +161,41 @@ export class CellNavigatorView extends Widget {
     });
     this.renderPopover();
     this.geometryDirty = true;
+    this.syncDensity();
     if (this.targetedId && !seen.has(this.targetedId)) {
       this.clearTarget();
     }
+  }
+
+  /**
+   * Fit every Cell marker into the rail without introducing a scrollbar.
+   * Markers keep their normal 24px rhythm while they fit, then shrink
+   * uniformly and switch to top alignment when the list becomes dense.
+   */
+  private syncDensity(): void {
+    const count = this.entries.length;
+    if (count === 0) {
+      this.rail.style.removeProperty('--jp-AgentWorkspace-navigatorItemHeight');
+      this.rail.classList.remove('is-dense');
+      return;
+    }
+    const available = Math.max(
+      0,
+      this.rail.clientHeight - NAVIGATOR_VERTICAL_PADDING
+    );
+    const slot = available > 0 ? available / count : NAVIGATOR_MAX_ITEM_HEIGHT;
+    const itemHeight = Math.max(
+      NAVIGATOR_MIN_ITEM_HEIGHT,
+      Math.min(NAVIGATOR_MAX_ITEM_HEIGHT, Math.floor(slot))
+    );
+    this.rail.style.setProperty(
+      '--jp-AgentWorkspace-navigatorItemHeight',
+      `${itemHeight}px`
+    );
+    this.rail.classList.toggle(
+      'is-dense',
+      count * NAVIGATOR_MAX_ITEM_HEIGHT > available
+    );
   }
 
   getMarker(cellId: string): HTMLButtonElement | null {

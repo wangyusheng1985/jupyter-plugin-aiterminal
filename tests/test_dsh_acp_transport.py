@@ -87,6 +87,20 @@ def main():
         elif method == "slow":
             time.sleep(float(params.get("delay", 5)))
             write({"jsonrpc": "2.0", "id": mid, "result": {"done": True}})
+        elif method == "heartbeat":
+            count = int(params.get("count", 3))
+            interval = float(params.get("interval", 0.2))
+            for _ in range(count):
+                time.sleep(interval)
+                write({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": "tick",
+                    },
+                })
+            write({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
         elif method == "exit":
             os._exit(3)
         elif method == "bad_json":
@@ -416,6 +430,61 @@ def test_request_timeout_wakes_pending(tmp_path: Path) -> None:
                 await transport.request("slow", {"delay": 2.0}, timeout=0.2)
             # A timed-out response arriving later is ignored, not cross-wired.
             assert (await transport.request("echo", {"value": "ok"}))["value"] == "ok"
+        finally:
+            await transport.close()
+
+    asyncio.run(_bounded(scenario()))
+
+
+def test_idle_timeout_is_reset_by_streaming_notifications(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        transport = await _start(tmp_path)
+        try:
+            # ~1.0s of work with a notification every 0.2s: shorter than the
+            # 0.6s idle window per gap, longer than it in total.
+            result = await transport.request(
+                "heartbeat",
+                {"count": 5, "interval": 0.2},
+                idle_timeout=0.6,
+                hard_timeout=5.0,
+            )
+            assert result["ok"] is True
+        finally:
+            await transport.close()
+
+    asyncio.run(_bounded(scenario()))
+
+
+def test_idle_timeout_fires_without_any_frames(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        transport = await _start(tmp_path)
+        try:
+            with pytest.raises(DshAcpError, match="made no progress"):
+                await transport.request(
+                    "slow",
+                    {"delay": 1.0},
+                    idle_timeout=0.2,
+                    hard_timeout=5.0,
+                )
+            # The transport stays usable and late responses are ignored.
+            assert (await transport.request("echo", {"value": "ok"}))["value"] == "ok"
+        finally:
+            await transport.close()
+
+    asyncio.run(_bounded(scenario()))
+
+
+def test_hard_timeout_caps_a_live_stream(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        transport = await _start(tmp_path)
+        try:
+            with pytest.raises(DshAcpError, match="hard limit"):
+                await transport.request(
+                    "heartbeat",
+                    {"count": 20, "interval": 0.1},
+                    idle_timeout=0.5,
+                    hard_timeout=0.8,
+                )
         finally:
             await transport.close()
 

@@ -2,6 +2,8 @@ import {
   ToolbarButton,
   addAboveIcon,
   addIcon,
+  collapseAllIcon,
+  expandAllIcon,
   runIcon,
   stopIcon
 } from '@jupyterlab/ui-components';
@@ -14,6 +16,8 @@ export interface AgentToolbarHost {
   insertBelow(): void;
   runAndAdvance(): void;
   interrupt(): void;
+  collapseAllOutputs(): void;
+  expandAllOutputs(): void;
   readonly uiState: WorkspaceUiState;
   subscribeUiState(listener: (state: WorkspaceUiState) => void): () => void;
 }
@@ -65,6 +69,28 @@ export function installAgentToolbar(
     onClick: () => host.interrupt()
   });
   toolbar.addItem('interrupt', interrupt);
+  const outputSeparator = new Widget();
+  outputSeparator.addClass('jp-AgentWorkspace-toolbarSeparator');
+  outputSeparator.node.setAttribute('role', 'separator');
+  toolbar.addItem('output-separator', outputSeparator);
+  toolbar.addItem(
+    'collapse-all-outputs',
+    new ToolbarButton({
+      icon: collapseAllIcon,
+      tooltip: 'Collapse all cell outputs',
+      noFocusOnClick: true,
+      onClick: () => host.collapseAllOutputs()
+    })
+  );
+  toolbar.addItem(
+    'expand-all-outputs',
+    new ToolbarButton({
+      icon: expandAllIcon,
+      tooltip: 'Expand all cell outputs',
+      noFocusOnClick: true,
+      onClick: () => host.expandAllOutputs()
+    })
+  );
   return host.subscribeUiState(state => {
     interrupt.enabled = state.interruptAvailable;
   });

@@ -231,6 +231,35 @@
   );
 }
 
+.jp-AgentWorkspace-uploadIndicator {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 3px 0 0 calc(var(--jp-cell-prompt-width, 64px) + 8px);
+  color: var(--jp-ui-font-color1);
+  font-size: var(--jp-ui-font-size1);
+}
+
+.jp-AgentWorkspace-uploadIndicator[hidden] {
+  display: none;
+}
+
+.jp-AgentWorkspace-uploadIndicator::before {
+  content: '';
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--jp-border-color2);
+  border-top-color: var(--jp-brand-color1, #1976d2);
+  border-radius: 50%;
+  animation: jp-AgentWorkspace-spin 0.8s linear infinite;
+}
+
+@keyframes jp-AgentWorkspace-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .jp-AgentWorkspace-cellInput:focus-visible {
   outline: 2px solid var(--jp-brand-color1, #1976d2);
   outline-offset: 1px;
@@ -324,6 +353,16 @@
  * it or every soft line break in prose renders as a hard line break; only
  * preformatted blocks keep the original whitespace.
  */
+.jp-AgentWorkspace-streamingOutcome .jp-AgentWorkspace-outcomeBody {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.jp-AgentWorkspace-streamingOutcome .jp-AgentWorkspace-streamingText {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .jp-AgentWorkspace-outcomeBody,
 .jp-AgentWorkspace-activityBody {
   white-space: normal;
@@ -539,7 +578,8 @@
   font-size: var(--jp-ui-font-size1, 13px);
 }
 
-.jp-AgentWorkspace-outcomeCopyButton {
+.jp-AgentWorkspace-outcomeCopyButton,
+.jp-AgentWorkspace-outcomePdfButton {
   min-height: 32px;
   min-width: 64px;
   padding: 4px 12px;
@@ -552,11 +592,13 @@
   font-weight: 600;
 }
 
-.jp-AgentWorkspace-outcomeCopyButton:hover {
+.jp-AgentWorkspace-outcomeCopyButton:hover,
+.jp-AgentWorkspace-outcomePdfButton:hover {
   background: var(--jp-layout-color2, #eeeeee);
 }
 
-.jp-AgentWorkspace-outcomeCopyButton:focus-visible {
+.jp-AgentWorkspace-outcomeCopyButton:focus-visible,
+.jp-AgentWorkspace-outcomePdfButton:focus-visible {
   outline: 2px solid var(--jp-brand-color1, #1976d2);
   outline-offset: 2px;
 }
@@ -910,10 +952,12 @@
   align-items: flex-end;
   justify-content: center;
   padding: 8px 6px;
-  overflow-x: visible;
-  overflow-y: auto;
+  overflow: hidden;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
+}
+
+.jp-AgentWorkspace-navigatorRail.is-dense {
+  justify-content: flex-start;
 }
 
 .jp-AgentWorkspace-navigatorItem {
@@ -924,8 +968,8 @@
   box-sizing: border-box;
   width: 28px;
   min-width: 28px;
-  height: 24px;
-  min-height: 24px;
+  height: var(--jp-AgentWorkspace-navigatorItemHeight, 24px);
+  min-height: var(--jp-AgentWorkspace-navigatorItemHeight, 24px);
   align-items: center;
   justify-content: flex-end;
   padding: 0;
@@ -1535,23 +1579,48 @@
   }
 }
 
+.jp-AgentWorkspace-globalStatus {
+  display: flex;
+  align-items: center;
+  height: var(--jp-statusbar-height, 24px);
+  min-width: 0;
+  max-width: 100%;
+  overflow: visible;
+}
+
+/* Hosted in JupyterLab's status bar: the global bar already supplies the
+   background and top border, and its fixed height must win here. */
+.jp-AgentWorkspace-globalStatus .jp-AgentWorkspace-status {
+  height: 100%;
+  min-height: 0;
+  padding: 0 4px;
+  background: transparent;
+  border-top: none;
+  align-content: center;
+  line-height: var(--jp-statusbar-height, 24px);
+}
+
+.jp-AgentWorkspace-status [hidden] {
+  display: none !important;
+}
+
 .jp-AgentWorkspace-status {
   position: relative;
   order: 3;
-  display: grid;
+  display: flex;
+  flex-wrap: nowrap;
   box-sizing: border-box;
   height: auto;
   min-height: 26px;
-  grid-template-columns:
-    auto minmax(0, 1fr)
-    auto auto auto auto auto auto auto auto;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   padding: 4px 10px;
   color: var(--jp-ui-font-color0, #111111);
   background: var(--jp-layout-color2, #eeeeee);
   border-top: var(--jp-border-width, 1px) solid var(--jp-border-color2, #e0e0e0);
-  font-size: 11px;
+  font-family: var(--jp-ui-font-family, system-ui, sans-serif);
+  font-size: var(--jp-ui-font-size1, 13px);
+  line-height: 1.2;
 }
 
 .jp-AgentWorkspace-statusConnection,
@@ -1578,9 +1647,16 @@
   font-weight: 600;
 }
 
-.jp-AgentWorkspace-statusCompact {
+.jp-AgentWorkspace-statusCompact,
+.jp-AgentWorkspace-statusArchive {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
   min-height: 20px;
-  padding: 0 6px;
+  padding: 0 8px;
+  line-height: 1;
+  text-align: center;
   border: var(--jp-border-width, 1px) solid var(--jp-border-color2, #e0e0e0);
   border-radius: 3px;
   background: var(--jp-layout-color1, #ffffff);
@@ -1589,17 +1665,20 @@
   font: inherit;
 }
 
-.jp-AgentWorkspace-statusCompact:hover:not(:disabled) {
+.jp-AgentWorkspace-statusCompact:hover:not(:disabled),
+.jp-AgentWorkspace-statusArchive:hover:not(:disabled) {
   color: var(--jp-content-link-color, #1976d2);
   border-color: var(--jp-content-link-color, #1976d2);
 }
 
-.jp-AgentWorkspace-statusCompact:focus-visible {
+.jp-AgentWorkspace-statusCompact:focus-visible,
+.jp-AgentWorkspace-statusArchive:focus-visible {
   outline: 2px solid var(--jp-brand-color1, #1976d2);
   outline-offset: 1px;
 }
 
-.jp-AgentWorkspace-statusCompact:disabled {
+.jp-AgentWorkspace-statusCompact:disabled,
+.jp-AgentWorkspace-statusArchive:disabled {
   cursor: not-allowed;
   opacity: 0.5;
 }
@@ -1617,6 +1696,8 @@
 .jp-AgentWorkspace-statusModelSelect {
   max-width: 16em;
   min-height: 20px;
+  align-self: center;
+  line-height: 1.2;
   padding: 0 4px;
   border: var(--jp-border-width, 1px) solid var(--jp-border-color2, #e0e0e0);
   border-radius: 3px;
@@ -1708,16 +1789,22 @@
   color: var(--jp-error-color1, #d32f2f);
 }
 
+.jp-AgentWorkspace-statusExecution[data-kind='state'] {
+  display: none;
+}
+
 .jp-AgentWorkspace-statusCwd {
   min-width: 0;
   overflow: hidden;
   color: var(--jp-ui-font-color2, #5b6570);
-  font-family: var(--jp-code-font-family, monospace);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .jp-AgentWorkspace-statusExecution {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
@@ -1787,6 +1874,14 @@
   color: var(--jp-ui-font-color0, #111111);
   font-size: var(--jp-ui-font-size1, 13px);
   line-height: 1.45;
+}
+
+.jp-AgentWorkspace-contextPopover.is-floating {
+  position: fixed;
+  z-index: 10000;
+  width: min(360px, calc(100vw - 16px));
+  max-height: min(70vh, 520px);
+  overflow: auto;
 }
 
 .jp-AgentWorkspace-contextPopover[hidden] {
@@ -2095,270 +2190,3 @@
 /* BTW side chat: a right-side panel inside the workspace. It is hidden until
    the user opens it from an answer card, stays usable in a narrow window, and
    keeps every important error visible instead of hiding it behind a tooltip. */
-.jp-AgentWorkspace-split {
-  display: flex;
-  flex: 1 1 auto;
-  min-height: 0;
-}
-
-.jp-BtwPanel {
-  display: flex;
-  flex-direction: column;
-  flex: 0 0 340px;
-  max-width: 50%;
-  min-width: 240px;
-  gap: 8px;
-  padding: 8px;
-  border-left: 1px solid var(--jp-border-color2, #d0d7de);
-  background: var(--jp-layout-color1, #ffffff);
-  color: var(--jp-ui-font-color1, #111);
-  font-family: var(--jp-ui-font-family, sans-serif);
-  font-size: var(--jp-ui-font-size1, 13px);
-  overflow: auto;
-}
-
-@media (max-width: 720px) {
-  .jp-BtwPanel {
-    flex: 1 1 auto;
-    max-width: none;
-    min-width: 0;
-    border-left: none;
-    border-top: 1px solid var(--jp-border-color2, #d0d7de);
-  }
-}
-
-.jp-BtwPanel[hidden] {
-  display: none;
-}
-
-.jp-BtwPanel-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  position: sticky;
-  top: 0;
-  background: inherit;
-  z-index: 1;
-}
-
-.jp-BtwPanel-title {
-  margin: 0;
-  font-size: var(--jp-ui-font-size2, 15px);
-  font-weight: 600;
-}
-
-.jp-BtwPanel-close {
-  min-width: 32px;
-  min-height: 32px;
-  border: 1px solid var(--jp-border-color2, #d0d7de);
-  border-radius: 4px;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  font: inherit;
-  font-size: 18px;
-  line-height: 1;
-}
-
-.jp-BtwPanel-close:focus-visible,
-.jp-BtwPanel-button:focus-visible {
-  outline: 2px solid var(--jp-brand-color1, #1976d2);
-  outline-offset: 2px;
-}
-
-.jp-BtwPanel-meta {
-  color: var(--jp-ui-font-color2, #5b6570);
-}
-
-.jp-BtwPanel-error {
-  padding: 6px 8px;
-  border: 1px solid var(--jp-error-color1, #d32f2f);
-  border-radius: 4px;
-  color: var(--jp-error-color1, #d32f2f);
-  background: var(--jp-layout-color0, #ffffff);
-}
-
-.jp-BtwPanel-error[hidden] {
-  display: none;
-}
-
-.jp-BtwPanel-messages {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.jp-BtwPanel-message {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--jp-layout-color2, #f0f0f0);
-}
-
-.jp-BtwPanel-message.is-user {
-  background: var(--jp-layout-color3, #e3e3e3);
-}
-
-.jp-BtwPanel-message.is-failed {
-  border: 1px solid var(--jp-error-color1, #d32f2f);
-}
-
-.jp-BtwPanel-messageBody {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.jp-BtwPanel-messageActions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-}
-
-.jp-BtwPanel-messageStatus {
-  color: var(--jp-ui-font-color2, #5b6570);
-}
-
-.jp-BtwPanel-button {
-  min-height: 32px;
-  padding: 4px 10px;
-  border: 1px solid var(--jp-border-color2, #d0d7de);
-  border-radius: 4px;
-  background: var(--jp-layout-color1, #ffffff);
-  color: var(--jp-ui-font-color1, #111);
-  cursor: pointer;
-  font: inherit;
-}
-
-.jp-BtwPanel-button.is-primary {
-  border-color: var(--jp-brand-color1, #1976d2);
-  color: var(--jp-content-link-color, #1976d2);
-  font-weight: 600;
-}
-
-.jp-BtwPanel-button:disabled {
-  cursor: default;
-  opacity: 0.6;
-}
-
-.jp-BtwPanel-queue {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.jp-BtwPanel-queue[hidden] {
-  display: none;
-}
-
-.jp-BtwPanel-queueHeading {
-  margin: 0;
-  font-size: var(--jp-ui-font-size1, 13px);
-  font-weight: 600;
-}
-
-.jp-BtwPanel-queueList {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.jp-BtwPanel-queueItem {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-  padding: 4px 6px;
-  border: 1px solid var(--jp-border-color2, #d0d7de);
-  border-radius: 4px;
-}
-
-.jp-BtwPanel-queueItem[data-status='unknown'],
-.jp-BtwPanel-queueItem[data-status='failed'] {
-  border-color: var(--jp-error-color1, #d32f2f);
-}
-
-.jp-BtwPanel-queueNote {
-  color: var(--jp-ui-font-color2, #5b6570);
-}
-
-.jp-BtwPanel-preview {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  border: 1px solid var(--jp-brand-color1, #1976d2);
-  border-radius: 6px;
-}
-
-.jp-BtwPanel-preview[hidden] {
-  display: none;
-}
-
-.jp-BtwPanel-previewLabel {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-weight: 600;
-}
-
-.jp-BtwPanel-previewInput,
-.jp-BtwPanel-input {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 6px 8px;
-  border: 1px solid var(--jp-border-color2, #d0d7de);
-  border-radius: 4px;
-  background: var(--jp-layout-color0, #ffffff);
-  color: inherit;
-  font: inherit;
-  resize: vertical;
-}
-
-.jp-BtwPanel-previewActions,
-.jp-BtwPanel-composerActions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.jp-BtwPanel-composer {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  position: sticky;
-  bottom: 0;
-  padding-top: 6px;
-  background: inherit;
-}
-
-.jp-AgentWorkspace-outcomeBtwButton {
-  min-height: 32px;
-  min-width: 56px;
-  padding: 4px 12px;
-  border: 1px solid var(--jp-border-color1, #b0b8c1);
-  border-radius: 4px;
-  background: var(--jp-layout-color1, #f5f5f5);
-  color: var(--jp-ui-font-color1, #111);
-  cursor: pointer;
-  font: inherit;
-  font-weight: 600;
-}
-
-.jp-AgentWorkspace-outcomeBtwButton:hover {
-  background: var(--jp-layout-color2, #eeeeee);
-}
-
-.jp-AgentWorkspace-outcomeBtwButton:focus-visible {
-  outline: 2px solid var(--jp-brand-color1, #1976d2);
-  outline-offset: 2px;
-}

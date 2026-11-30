@@ -63,6 +63,17 @@ export interface AgentAcceptedEvent {
   sessionId: string;
 }
 
+/**
+ * A stop request had nothing to cancel on the server (the turn never started,
+ * or it already ended and only the browser's view was stale). It settles the
+ * running view without touching blocks, context state, or the session id.
+ */
+export interface AgentInterruptSettledEvent {
+  type: 'interrupt_settled';
+  turnId?: string;
+  cellId?: string;
+}
+
 export interface AgentErrorEvent {
   type: 'error';
   turnId?: string;
@@ -311,6 +322,7 @@ export interface AgentConfigurationRequestMessage {
 export type AgentServerEvent =
   | AgentReadyEvent
   | AgentAcceptedEvent
+  | AgentInterruptSettledEvent
   | AgentErrorEvent
   | AgentTextEvent
   | AgentThinkingEvent
@@ -501,6 +513,7 @@ export function applyServerEvent(
         : blocks;
     case 'ready':
     case 'accepted':
+    case 'interrupt_settled':
     case 'exec_output':
     case 'exec_done':
     case 'exec_error':

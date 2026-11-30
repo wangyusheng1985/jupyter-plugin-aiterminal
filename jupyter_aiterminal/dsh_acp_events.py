@@ -41,6 +41,13 @@ Projection rules:
   tool call id. Tool naming is fixed by the first trusted ``tool_call``;
   later updates cannot silently rename an activity. ``outputSummary`` is
   bounded text from the standard content blocks and never the raw input.
+  The full result is projected separately (bounded at
+  ``TOOL_OUTPUT_MAX_CHARACTERS``) and exposed through ``tool_output()`` so the
+  legacy execution record is not truncated to the 400-character summary.
+  The tool's ``rawInput`` is kept off the event too, but projected separately
+  (bounded and API-key-masked) and exposed through
+  :meth:`DshAcpEventProjector.tool_input` so the host bridge can render the
+  command/file a step actually used.
 * Unknown update kinds and unknown methods are ignored safely. ACP does not
   expose artifact presentation/change events through this surface, so no
   artifact event is fabricated. Questions and permissions are host-owned; this
@@ -64,11 +71,25 @@ triggered.
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Mapping
 from typing import Any
 
 OUTPUT_SUMMARY_MAX_CHARACTERS = 400
+# The execution record shows the tool input (for a shell call, the command that
+# ran), so the host bridge needs it. It is bounded so one pathological payload
+# cannot bloat the notebook, and obvious API-key shapes are masked; the input is
+# never placed on the ``dsh/v1`` product event itself.
+TOOL_INPUT_MAX_CHARACTERS = 4000
+# The legacy execution record shows the tool's real output, not a teaser. The
+# product event keeps its 400-character ``outputSummary``; the full (bounded)
+# result is exposed to the host bridge through ``tool_output()`` so a bash log
+# is no longer cut off mid-line. The runtime already caps a tool result near
+# 50k characters, so this bound is a safety net instead of a normal cut.
+TOOL_OUTPUT_MAX_CHARACTERS = 100_000
 _TRUNCATION_SUFFIX = "\u2026"
+_SECRET_VALUE_PATTERN = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 
 _SESSION_UPDATE_METHOD = "session/update"
 _FINISHED_TOOL_STATUSES = {"completed": "ok", "failed": "error"}
@@ -92,6 +113,13 @@ def _bounded_output_summary(text: str) -> str:
     if len(text) <= OUTPUT_SUMMARY_MAX_CHARACTERS:
         return text
     return text[:OUTPUT_SUMMARY_MAX_CHARACTERS] + _TRUNCATION_SUFFIX
+
+
+def _bounded_tool_output(text: str) -> str:
+    """Keep a tool result whole for the execution record, up to a safety cap."""
+    if len(text) <= TOOL_OUTPUT_MAX_CHARACTERS:
+        return text
+    return text[:TOOL_OUTPUT_MAX_CHARACTERS] + _TRUNCATION_SUFFIX
 
 
 def _content_text(value: Any) -> str | None:
@@ -132,6 +160,35 @@ def _bounded_text(value: Any, limit: int = 400) -> str | None:
     return value[:limit] + _TRUNCATION_SUFFIX
 
 
+def _bounded_tool_input(value: Any) -> Any | None:
+    """Project an ACP ``rawInput`` payload for the host's execution record.
+
+    The structure is preserved for normally sized inputs so the UI can render
+    ``command``/``file_path`` fields; oversized or non-JSON payloads degrade to
+    a truncated string instead of growing the document without bound.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        masked = _SECRET_VALUE_PATTERN.sub(
+            "[redacted]", value[:TOOL_INPUT_MAX_CHARACTERS]
+        )
+        if len(value) <= TOOL_INPUT_MAX_CHARACTERS:
+            return masked
+        return masked + _TRUNCATION_SUFFIX
+    try:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return None
+    text = _SECRET_VALUE_PATTERN.sub("[redacted]", text)
+    if len(text) > TOOL_INPUT_MAX_CHARACTERS:
+        return text[:TOOL_INPUT_MAX_CHARACTERS] + _TRUNCATION_SUFFIX
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
 class DshAcpEventProjector:
     """Stateful, side-effect-free projector for one ACP session run."""
 
@@ -150,6 +207,8 @@ class DshAcpEventProjector:
         self._synthetic_message_id: str | None = None
         self._synthetic_message_ordinal = 0
         self._tool_names: dict[str, str] = {}
+        self._tool_inputs: dict[str, Any] = {}
+        self._tool_outputs: dict[str, str] = {}
         self._finished_activities: set[str] = set()
         self._thought_ids: set[str] = set()
         self._synthetic_thought_id: str | None = None
@@ -169,6 +228,23 @@ class DshAcpEventProjector:
             "sessionId": self._session_id,
             "runtimeId": self._runtime_id,
         }
+
+    def tool_input(self, tool_call_id: str) -> Any | None:
+        """Bounded input published by the ACP ``tool_call``, for the host bridge.
+
+        This is intentionally a side lookup rather than an event field: the
+        product event stays free of raw payloads, while the legacy
+        ``tool_start`` projection can still fill the execution record.
+        """
+        return self._tool_inputs.get(tool_call_id)
+
+    def tool_output(self, tool_call_id: str) -> str | None:
+        """Full (bounded) tool result, for the host bridge's execution record.
+
+        The ``dsh/v1`` event only carries the short ``outputSummary``; truncating
+        the record to that summary made long bash logs look cut in half.
+        """
+        return self._tool_outputs.get(tool_call_id)
 
     def begin(self) -> list[dict[str, Any]]:
         """Emit the one ``run.started`` event for this host-owned run."""
@@ -412,6 +488,9 @@ class DshAcpEventProjector:
         if not _non_empty_string(tool_name):
             return []
         self._tool_names[tool_call_id] = tool_name
+        projected_input = _bounded_tool_input(update.get("rawInput"))
+        if projected_input is not None:
+            self._tool_inputs[tool_call_id] = projected_input
         # A tool call starts a new assistant message; a late call after its
         # terminal update must enrich the name, not regress the activity.
         self._synthetic_message_id = None
@@ -465,6 +544,7 @@ class DshAcpEventProjector:
         summary = _content_text(update.get("content"))
         if summary is not None:
             event["outputSummary"] = _bounded_output_summary(summary)
+            self._tool_outputs[tool_call_id] = _bounded_tool_output(summary)
         if phase == "finished":
             self._finished_activities.add(tool_call_id)
         return [event]

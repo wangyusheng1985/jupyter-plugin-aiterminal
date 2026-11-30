@@ -260,7 +260,11 @@ def test_settings_budget_reaches_the_acp_profile_patch(tmp_path: Path):
     workspace_root = tmp_path / "workspace"
 
     rows = build_acp_profile_patches(config, workspace_root=workspace_root)
-    by_id = {row["id"]: row for row in rows}
+    by_id = {
+        row["id"]: row
+        for row in rows
+        if "id" in row
+    }
     model = by_id["llm-pi-ai"]["config"]["providers"]["jupyter-aiterminal"][
         "models"
     ][0]

@@ -5,6 +5,8 @@ jest.mock('@jupyterlab/ui-components', () => ({
   },
   addAboveIcon: {},
   addIcon: {},
+  collapseAllIcon: {},
+  expandAllIcon: {},
   runIcon: {},
   stopIcon: {}
 }));
@@ -49,6 +51,8 @@ describe('Agent workspace toolbar', () => {
       insertBelow: jest.fn(),
       runAndAdvance: jest.fn(),
       interrupt: jest.fn(),
+      collapseAllOutputs: jest.fn(),
+      expandAllOutputs: jest.fn(),
       uiState,
       subscribeUiState: jest.fn(
         (listener: (state: WorkspaceUiState) => void) => {
@@ -69,7 +73,10 @@ describe('Agent workspace toolbar', () => {
       'insert',
       'execution-separator',
       'run',
-      'interrupt'
+      'interrupt',
+      'output-separator',
+      'collapse-all-outputs',
+      'expand-all-outputs'
     ]);
     expect(items).not.toContain('cellType');
   });
@@ -106,6 +113,8 @@ describe('Agent workspace toolbar', () => {
       insertBelow: jest.fn(),
       runAndAdvance: jest.fn(),
       interrupt: jest.fn(),
+      collapseAllOutputs: jest.fn(),
+      expandAllOutputs: jest.fn(),
       uiState: idle,
       subscribeUiState: (next: (state: WorkspaceUiState) => void) => {
         listener = next;

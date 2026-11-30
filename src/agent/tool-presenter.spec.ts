@@ -58,6 +58,30 @@ describe('presentTool', () => {
     expect(presentation.category).toBe('shell');
   });
 
+  it('recognizes lowercase DSH tool names and their published input', () => {
+    const presentation = presentTool(
+      tool({
+        name: 'bash',
+        input: { command: 'docker run --detach antest-dev-postgres' },
+        output: 'ok\n'
+      })
+    );
+    expect(presentation.title).toBe(
+      'bash docker run --detach antest-dev-postgres'
+    );
+    expect(presentation.category).toBe('shell');
+
+    const read = presentTool(
+      tool({
+        name: 'read',
+        input: { file_path: '/tmp/project/src/workspace.ts' },
+        output: 'one\n'
+      })
+    );
+    expect(read.category).toBe('read');
+    expect(read.title).toBe('read .../src/workspace.ts');
+  });
+
   it('extracts diff statistics for mutations', () => {
     const presentation = presentTool(
       tool({

@@ -237,6 +237,9 @@ class DshProviderConfig:
     # Selectable model ids for the same provider. ``model`` is always first and
     # is the default; an empty tuple keeps the single-model behavior.
     models: tuple[str, ...] = ()
+    # Input modalities every configured model declares. The runtime treats a
+    # model without ``image`` here as text-only and refuses ``read_image``.
+    input_modalities: tuple[str, ...] = ("text", "image")
 
     @property
     def api_key_env(self) -> str:
@@ -672,6 +675,7 @@ def parse_dsh_provider_config(
         max_output_tokens=max_output_tokens,
     )
     models = _parse_models(raw.get("models"), default=values["model"])
+    input_modalities = _parse_input_modalities(raw.get("modelInputModalities"))
 
     return DshProviderConfig(
         api_protocol=protocol,
@@ -682,7 +686,43 @@ def parse_dsh_provider_config(
         token=values["token"],
         budget=budget,
         models=models,
+        input_modalities=input_modalities,
     )
+
+
+_MODEL_MODALITIES = ("text", "image")
+
+
+def _parse_input_modalities(value: Any) -> tuple[str, ...]:
+    """Parse the declared model input modalities.
+
+    The runtime resolves image support from this list; an absent or empty
+    value means text-only, which makes ``read_image`` refuse every image. The
+    default keeps the historical image-capable behavior, and a text-only
+    deployment can opt out with ``["text"]``.
+    """
+    if value is None:
+        return ("text", "image")
+    if not isinstance(value, (list, tuple)):
+        raise AgentConfigError("modelInputModalities must be an array of modalities.")
+    entries: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise AgentConfigError(
+                "Each modelInputModalities entry must be a string."
+            )
+        text = item.strip()
+        if text not in _MODEL_MODALITIES:
+            raise AgentConfigError(
+                f"Unsupported model input modality: {text!r}."
+            )
+        if text not in entries:
+            entries.append(text)
+    if not entries:
+        raise AgentConfigError(
+            "modelInputModalities must name at least one modality."
+        )
+    return tuple(entries)
 
 
 def _parse_models(value: Any, *, default: str) -> tuple[str, ...]:
@@ -749,6 +789,9 @@ def build_provider_insert_patch(config: DshProviderConfig) -> dict[str, Any]:
                                     "id": model_id,
                                     "contextWindow": budget.context_window,
                                     "maxTokens": budget.max_output_tokens,
+                                    # The runtime refuses read_image unless the
+                                    # model declares image input.
+                                    "input": list(config.input_modalities),
                                 }
                                 for model_id in model_ids(config)
                             ],

@@ -361,6 +361,58 @@ describe('CellView output state', () => {
     };
   }
 
+  it('uploads one clipboard file batch and inserts relative paths', async () => {
+    let finish: (paths: string[]) => void = () => undefined;
+    const upload = new Promise<string[]>(resolve => {
+      finish = resolve;
+    });
+    const onPasteFiles = jest.fn(() => upload);
+    const onPasteError = jest.fn();
+    const view = new CellView('cell-1', {
+      ...handlers(),
+      onPasteFiles,
+      onPasteError
+    });
+    const editor = view.node.querySelector<HTMLTextAreaElement>(
+      '.jp-AgentWorkspace-cellInput'
+    )!;
+    editor.value = 'look at ';
+    const file = new File([new Uint8Array([1, 2, 3])], 'shot.png', {
+      type: 'image/png'
+    });
+    const paste = (): ClipboardEvent => {
+      const event = new Event('paste', {
+        bubbles: true,
+        cancelable: true
+      }) as ClipboardEvent;
+      Object.defineProperty(event, 'clipboardData', {
+        value: { files: [file], items: [] }
+      });
+      editor.dispatchEvent(event);
+      return event;
+    };
+
+    const first = paste();
+    const second = paste();
+    expect(first.defaultPrevented).toBe(true);
+    expect(second.defaultPrevented).toBe(true);
+    expect(onPasteFiles).toHaveBeenCalledTimes(1);
+    expect(
+      view.node.querySelector<HTMLElement>('.jp-AgentWorkspace-uploadIndicator')
+        ?.hidden
+    ).toBe(false);
+
+    finish(['notes/.resources/shot.png']);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(editor.value).toBe('look at \nnotes/.resources/shot.png');
+    expect(onPasteError).not.toHaveBeenCalled();
+    expect(
+      view.node.querySelector<HTMLElement>('.jp-AgentWorkspace-uploadIndicator')
+        ?.hidden
+    ).toBe(true);
+    view.dispose();
+  });
+
   it('renders [*] for queued cells without a running animation', () => {
     const notebook = new WorkspaceNotebook();
     const view = new CellView('cell-1', handlers());
@@ -1162,6 +1214,121 @@ describe('AgentWorkspaceContent queue scheduling', () => {
     content.dispose();
   });
 
+  it('shows a native notification when completion happens in the background', () => {
+    const created: Array<{ title: string; options: NotificationOptions }> = [];
+    const originalNotification = Object.getOwnPropertyDescriptor(
+      window,
+      'Notification'
+    );
+    const originalSecure = Object.getOwnPropertyDescriptor(
+      window,
+      'isSecureContext'
+    );
+    const originalVisibility = Object.getOwnPropertyDescriptor(
+      document,
+      'visibilityState'
+    );
+    const focus = jest.spyOn(document, 'hasFocus').mockReturnValue(false);
+    class FakeNotification {
+      static permission: NotificationPermission = 'granted';
+      static requestPermission = jest.fn();
+      onclick: (() => void) | null = null;
+      close = jest.fn();
+      constructor(
+        readonly title: string,
+        readonly options: NotificationOptions
+      ) {
+        created.push({ title, options });
+      }
+    }
+    Object.defineProperty(window, 'Notification', {
+      configurable: true,
+      value: FakeNotification
+    });
+    Object.defineProperty(window, 'isSecureContext', {
+      configurable: true,
+      value: true
+    });
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'hidden'
+    });
+
+    // eslint-disable-next-line jupyter/require-disposable-ownership
+    const content = new AgentWorkspaceContent(null);
+    const internals = content as unknown as WorkspaceInternals;
+    try {
+      content.notebook.setSource('first');
+      internals.runCell(false);
+      const turnId = content.notebook.activeRun!.id;
+      content.session.running = false;
+      content.session.connected = true;
+      content.session.error = null;
+      content.session.turn = setTurnStatus(createTurn(turnId), 'done', []);
+      internals.onSessionChange();
+
+      expect(created).toHaveLength(1);
+      expect(created[0].title).toBe('AI Terminal');
+      expect(String(created[0].options.body)).toContain(
+        'Agent cell [1] completed'
+      );
+    } finally {
+      content.dispose();
+      focus.mockRestore();
+      const restore = (
+        target: object,
+        key: string,
+        descriptor: PropertyDescriptor | undefined
+      ): void => {
+        if (descriptor) {
+          Object.defineProperty(target, key, descriptor);
+        } else {
+          delete (target as Record<string, unknown>)[key];
+        }
+      };
+      restore(window, 'Notification', originalNotification);
+      restore(window, 'isSecureContext', originalSecure);
+      restore(document, 'visibilityState', originalVisibility);
+    }
+  });
+
+  it('clears a leftover running cell locally when no run is active', () => {
+    const content = new AgentWorkspaceContent(null);
+    const cell = content.notebook.cells[0];
+    // A zombie cell: drawn as running but no in-memory run owns it (for
+    // example after the socket dropped mid-turn and never reconnected).
+    cell.status = 'running';
+    cell.turn = createTurn('run-stale');
+    cell.turn.status = 'running';
+    content.session.connected = false;
+
+    content.interrupt();
+
+    expect(cell.status).toBe('interrupted');
+    expect(cell.turn?.status).toBe('interrupted');
+    expect(content.uiState.interruptAvailable).toBe(false);
+    content.dispose();
+  });
+
+  it('settles an unclaimed running cell after the ready handshake', () => {
+    const content = new AgentWorkspaceContent(null);
+    const internals = content as unknown as WorkspaceInternals;
+    const cell = content.notebook.cells[0];
+    cell.status = 'running';
+    cell.turn = createTurn('run-stale');
+    cell.turn.status = 'running';
+
+    content.session.connected = true;
+    content.session.serverStateKnown = true;
+    content.session.running = false;
+    content.session.serverActiveTurnId = null;
+    internals.onSessionChange();
+
+    expect(cell.status).toBe('interrupted');
+    expect(cell.turn?.status).toBe('interrupted');
+    content.dispose();
+  });
+
   it('interrupts the active AI cell and then starts the queued cell', () => {
     const interrupt = jest.mocked(AgentSession.prototype.interrupt);
     const exec = jest
@@ -1176,6 +1343,7 @@ describe('AgentWorkspaceContent queue scheduling', () => {
     content.notebook.setSource('!second');
     internals.runCell(false);
 
+    content.session.connected = true;
     content.interrupt();
     expect(interrupt).toHaveBeenCalledTimes(1);
     expect(content.notebook.activeRun?.kind).toBe('ai');
@@ -1507,7 +1675,7 @@ describe('AgentWorkspaceContent input history', () => {
   it('shows unified status text without an AI or Command mode label', () => {
     const content = new AgentWorkspaceContent(null);
     const internals = content as unknown as WorkspaceInternals;
-    const status = content.node.querySelector('.jp-AgentWorkspace-status');
+    const status = content.node;
 
     expect(status?.textContent).toContain('Local tools');
     expect(status?.textContent).toContain('Ready');
@@ -1967,6 +2135,7 @@ describe('AgentWorkspaceContent page interaction', () => {
     runCell(advance: boolean): void;
     onSessionChange(): void;
     persistNow(): void;
+    runArchive(): void;
     saveCoordinator: {
       flush(): Promise<void>;
       state: {
@@ -2109,6 +2278,45 @@ describe('AgentWorkspaceContent page interaction', () => {
       content.node.querySelector('.jp-AgentWorkspace-status')?.parentElement
     ).toBe(content.node);
     content.dispose();
+  });
+
+  it('floats the context choice above the global status bar when hosted', () => {
+    const content = new AgentWorkspaceContent(null);
+    document.body.append(content.node);
+    const popover = content.statusBar.node.querySelector<HTMLElement>(
+      '.jp-AgentWorkspace-contextPopover'
+    );
+    // The plugin marks the bar as hosted in JupyterLab's global status bar.
+    content.statusBar.setHosted(true);
+    jest
+      .spyOn(content.statusBar.node, 'getBoundingClientRect')
+      .mockReturnValue({
+        top: 700,
+        left: 120,
+        width: 600,
+        height: 24,
+        right: 720,
+        bottom: 724,
+        x: 120,
+        y: 700,
+        toJSON: () => ({})
+      } as DOMRect);
+
+    content.statusBar.openHistoryChoice(2, 'unavailable');
+    expect(popover?.parentElement).toBe(document.body);
+    expect(popover?.classList.contains('is-floating')).toBe(true);
+    expect(popover?.hidden).toBe(false);
+    // Anchored above the status bar, not off-screen.
+    expect(popover?.style.bottom).toBe(`${window.innerHeight - 700 + 6}px`);
+    expect(popover?.style.left).toBe('120px');
+
+    content.statusBar.closeHistoryChoice();
+    expect(popover?.parentElement).toBe(content.statusBar.node);
+    expect(popover?.classList.contains('is-floating')).toBe(false);
+    expect(popover?.hidden).toBe(true);
+
+    content.dispose();
+    content.node.remove();
   });
 
   it('renders fixed status regions for connection, cwd, and execution state', () => {
@@ -2474,6 +2682,77 @@ describe('AgentWorkspaceContent page interaction', () => {
     content.dispose();
   });
 
+  it('archives by compacting first, then clearing every cell and keeping the session', () => {
+    const sendUser = jest.mocked(AgentSession.prototype.sendUser);
+    const resetContext = jest.spyOn(AgentSession.prototype, 'resetContext');
+    const content = new AgentWorkspaceContent(null);
+    const internals = content as unknown as PageInternals;
+    content.notebook.agentSessionId = 'session-archived';
+    content.notebook.current.source = 'first task';
+
+    internals.runArchive();
+
+    expect(sendUser).toHaveBeenCalledTimes(1);
+    expect(sendUser).toHaveBeenCalledWith(
+      '/compact',
+      expect.stringMatching(/^run-/)
+    );
+    // original cell, the /compact cell, and the trailing draft cell
+    expect(content.notebook.cells).toHaveLength(3);
+    expect(content.notebook.cells[1].source).toBe('/compact');
+
+    content.session.running = false;
+    content.session.connected = true;
+    content.session.error = null;
+    internals.onSessionChange();
+
+    // The archive leaves exactly the fresh row a new tab would show: cell-1.
+    expect(content.notebook.empty).toBe(false);
+    expect(content.notebook.cells).toHaveLength(1);
+    expect(content.notebook.cells[0].id).toBe('cell-1');
+    expect(content.notebook.current.source).toBe('');
+    expect(content.notebook.current.status).toBe('idle');
+    expect(content.notebook.agentSessionId).toBe('session-archived');
+    expect(resetContext).not.toHaveBeenCalled();
+
+    // That fresh row continues the same session.
+    content.notebook.current.source = 'next task';
+    internals.runCell(false);
+    expect(sendUser).toHaveBeenLastCalledWith(
+      'next task',
+      expect.stringMatching(/^run-/)
+    );
+    expect(content.notebook.agentSessionId).toBe('session-archived');
+    content.dispose();
+  });
+
+  it('keeps the cells when archiving cannot complete the compaction turn', () => {
+    const sendUser = jest.mocked(AgentSession.prototype.sendUser);
+    const content = new AgentWorkspaceContent(null);
+    const internals = content as unknown as PageInternals;
+    content.notebook.current.source = 'first task';
+
+    internals.runArchive();
+    expect(sendUser).toHaveBeenCalledWith(
+      '/compact',
+      expect.stringMatching(/^run-/)
+    );
+
+    content.session.running = false;
+    content.session.connected = true;
+    content.session.error = 'compaction failed';
+    internals.onSessionChange();
+
+    // original cell, the /compact cell, and the trailing draft cell
+    expect(content.notebook.cells).toHaveLength(3);
+    expect(content.notebook.cells[1].source).toBe('/compact');
+    expect(
+      content.node.querySelector('.jp-AgentWorkspace-statusExecution')
+        ?.textContent ?? ''
+    ).toContain('Archive cancelled');
+    content.dispose();
+  });
+
   it('keeps AI execution usable while recovering from a save failure', async () => {
     const save = jest
       .fn<Promise<unknown>, []>()
@@ -2728,7 +3007,7 @@ describe('AgentWorkspaceContent page interaction', () => {
 
     continueButton?.click();
     expect(sendUser).toHaveBeenCalledTimes(1);
-    content.node.querySelector('.jp-AgentWorkspace-status')?.dispatchEvent(
+    content.node?.dispatchEvent(
       new KeyboardEvent('keydown', {
         key: 'Escape',
         bubbles: true,
@@ -2973,7 +3252,7 @@ describe('AgentWorkspaceContent page interaction', () => {
       content.node.querySelector('.jp-AgentWorkspace-contextChoice.is-primary')
     );
 
-    content.node.querySelector('.jp-AgentWorkspace-status')?.dispatchEvent(
+    content.node?.dispatchEvent(
       new KeyboardEvent('keydown', {
         key: 'Escape',
         bubbles: true,
@@ -3418,6 +3697,21 @@ describe('AgentWorkspaceContent page interaction', () => {
     internals.onSessionChange();
     await Promise.resolve();
     expect(reveal).toHaveBeenCalledWith(runningId);
+
+    reveal.mockClear();
+    content.session.blocks = [
+      {
+        kind: 'tool',
+        id: 'tool-1',
+        name: 'Bash',
+        input: { command: 'pwd' },
+        output: '/root',
+        status: 'running'
+      }
+    ];
+    internals.onSessionChange();
+    await Promise.resolve();
+    expect(reveal).not.toHaveBeenCalled();
 
     nearTail.mockReturnValue(false);
     const notebook = content.node.querySelector('.jp-AgentWorkspace-notebook');
@@ -5065,10 +5359,12 @@ describe('effective configuration report', () => {
   it('renders model, usage, and compact controls from session metadata', () => {
     const onSelectModel = jest.fn();
     const onCompact = jest.fn();
+    const onArchive = jest.fn();
     const status = new StatusBar({
       ...handlers(),
       onSelectModel,
-      onCompact
+      onCompact,
+      onArchive
     });
     status.sync(readyState(), workspaceOverview([]), null, null, {
       models: [
@@ -5114,6 +5410,18 @@ describe('effective configuration report', () => {
     expect(compact?.disabled).toBe(false);
     compact?.click();
     expect(onCompact).toHaveBeenCalledTimes(1);
+
+    const archive = status.node.querySelector<HTMLButtonElement>(
+      '.jp-AgentWorkspace-statusArchive'
+    );
+    expect(archive?.textContent).toBe('Archive');
+    expect(archive?.hidden).toBe(false);
+    expect(archive?.disabled).toBe(false);
+    // Requested order: model switcher, then Compact, then Archive.
+    expect(compact?.previousElementSibling).toBe(modelGroup);
+    expect(archive?.previousElementSibling).toBe(compact);
+    archive?.click();
+    expect(onArchive).toHaveBeenCalledTimes(1);
     status.dispose();
   });
 

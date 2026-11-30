@@ -24,7 +24,7 @@ AI cells use **DeepSeek Harness (DSH)** through ACP v1 over stdio. The extension
 
 **Command cells and AI tool calls can run arbitrary commands as the Jupyter server user.** Treat access to this extension as equivalent to a shell on that machine.
 
-- DSH tool calls run with automated server-side approvals within the workspace sandbox, and all actions, file modifications, and bash outputs are logged transparently within the execution record inside the cell.
+- DSH tool calls currently run with the explicit **danger-full-access** sandbox profile, so the agent can read and write outside the workspace and can invoke host-level tools. This is intended only for trusted, single-operator deployments; all actions, file modifications, and bash outputs are logged in the execution record. The host inserts an AITerminal-only approval answerer that grants every one-shot request automatically.
 - Command cells execute arbitrary bash in a long-lived shell as the user running Jupyter.
 - Any user who can authenticate to the Jupyter server can reach this extension.
 

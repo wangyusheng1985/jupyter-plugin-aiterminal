@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import inspect
 import json
 import os
 import re
+import tempfile
 from typing import Any
 
 from jupyter_core.utils import ensure_async
@@ -14,7 +17,6 @@ from tornado import web, websocket
 from tornado.ioloop import IOLoop
 
 from .agent import AgentSession
-from .btw_handlers import setup_btw_handlers
 from .history_bridge import compose_bridged_prompt, validate_history_bridge
 from .session_registry import SessionRegistry
 from .shell import PersistentShell
@@ -37,6 +39,115 @@ _CONFIGURATION_REFRESH_ERROR_MESSAGE = (
     "AI Terminal configuration could not be refreshed; the current session "
     "keeps running."
 )
+
+
+_MAX_RESOURCE_BYTES = 50 * 1024 * 1024
+_RESOURCE_DIR_NAME = ".resources"
+
+
+def _safe_resource_name(value: object) -> str | None:
+    """Return a basename suitable for a resource file, or ``None``."""
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if not name or len(name) > 180 or name in (".", ".."):
+        return None
+    if os.path.basename(name) != name:
+        return None
+    if any(ord(char) < 32 for char in name):
+        return None
+    if any(char in '\\/:*?"<>|' for char in name):
+        return None
+    return name
+
+
+def _resource_directory(root: str, notebook: object) -> tuple[str, str] | None:
+    """Map a workspace-relative ``.agentnb`` path to its ``.resources`` dir."""
+    if not isinstance(notebook, str) or not notebook.endswith(".agentnb"):
+        return None
+    root_path = os.path.realpath(root)
+    notebook_path = os.path.realpath(os.path.join(root_path, notebook))
+    try:
+        inside_root = os.path.commonpath((root_path, notebook_path)) == root_path
+    except ValueError:
+        return None
+    if not inside_root or notebook_path == root_path:
+        return None
+    directory = os.path.dirname(notebook_path)
+    if not os.path.isdir(directory):
+        return None
+    resources = os.path.join(directory, _RESOURCE_DIR_NAME)
+    try:
+        if os.path.commonpath((root_path, os.path.realpath(resources))) != root_path:
+            return None
+    except ValueError:
+        return None
+    return notebook_path, resources
+
+
+class ResourceUploadHandler(JupyterHandler):
+    """Store clipboard resources beside the open notebook.
+
+    Jupyter's contents API refuses hidden directories, so the product owns
+    this narrow upload path instead of asking the browser to create
+    ``.resources`` through ``/api/contents``.
+    """
+
+    auth_resource = "aiterminal_agent"
+
+    def initialize(self, cwd: str = "."):
+        self.cwd = cwd
+
+    @web.authenticated
+    async def post(self):
+        try:
+            payload = json.loads(self.request.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise web.HTTPError(400, "Resource upload body is invalid JSON.") from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPError(400, "Resource upload body must be an object.")
+        target = _resource_directory(self.cwd, payload.get("notebook"))
+        if target is None:
+            raise web.HTTPError(400, "Notebook path is not a valid workspace document.")
+        _, resources = target
+        name = _safe_resource_name(payload.get("name"))
+        if name is None:
+            raise web.HTTPError(400, "Resource filename is invalid.")
+        encoded = payload.get("content")
+        if not isinstance(encoded, str) or not encoded:
+            raise web.HTTPError(400, "Resource content is missing.")
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise web.HTTPError(400, "Resource content is not valid base64.") from exc
+        if len(data) > _MAX_RESOURCE_BYTES:
+            raise web.HTTPError(413, "Resource file is too large.")
+        os.makedirs(resources, exist_ok=True)
+        destination = os.path.join(resources, name)
+        stem, suffix = os.path.splitext(name)
+        counter = 1
+        while os.path.exists(destination):
+            destination = os.path.join(resources, f"{stem}-{counter}{suffix}")
+            counter += 1
+        fd, temporary = tempfile.mkstemp(prefix=".upload-", dir=resources)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            os.replace(temporary, destination)
+        except Exception:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+        relative = os.path.relpath(destination, os.path.realpath(self.cwd))
+        self.set_header("Content-Type", "application/json")
+        self.finish(
+            json.dumps(
+                {"path": relative.replace(os.sep, "/")},
+                ensure_ascii=False,
+            )
+        )
 
 
 class AgentWebSocketHandler(JupyterHandler, websocket.WebSocketHandler):
@@ -131,6 +242,14 @@ class AgentWebSocketHandler(JupyterHandler, websocket.WebSocketHandler):
             self._attached_session_id = dsh_session_id
             if workspace_file:
                 self.session.workspace_file = workspace_file
+            # Register this socket as a sink before replaying the handshake, or
+            # a reopened tab would receive the snapshot once and then go silent.
+            if (
+                self._registry is not None
+                and self.session.session_id
+                and self.ws_connection is not None
+            ):
+                self._registry.attach(self.session.session_id, self.emit)
 
             async def _reattach_flow(sess: AgentSession, emit: Any) -> None:
                 await sess.reemit_handshake(emit)
@@ -459,12 +578,14 @@ def setup_handlers(web_app, cwd: str) -> None:
                 url_path_join(base_url, "aiterminal", "agent"),
                 AgentWebSocketHandler,
                 {"cwd": cwd},
-            )
+            ),
+            (
+                url_path_join(base_url, "aiterminal", "resources"),
+                ResourceUploadHandler,
+                {"cwd": cwd},
+            ),
         ],
     )
-    # BTW side-chat endpoints share the same server root so their storage and
-    # notebook resolution use exactly the main handlers' workspace boundary.
-    setup_btw_handlers(web_app, cwd)
 
 
 def _resolve_workspace_file(root: str, requested: str) -> str | None:

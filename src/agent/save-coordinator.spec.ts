@@ -125,6 +125,33 @@ describe('WorkspaceSaveCoordinator', () => {
     });
   });
 
+  it('throttles background writes while a stream keeps dirtying the document', async () => {
+    const save = jest.fn().mockResolvedValue(undefined);
+    const coordinator = new WorkspaceSaveCoordinator({
+      synchronize: jest.fn(),
+      save,
+      minIntervalMs: 2000
+    });
+
+    coordinator.markDirty();
+    await jest.advanceTimersByTimeAsync(400);
+    expect(save).toHaveBeenCalledTimes(1);
+
+    // Streaming deltas keep arriving while the background write is running.
+    for (let index = 0; index < 20; index += 1) coordinator.markDirty();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(save).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(coordinator.state).toMatchObject({
+      phase: 'saved',
+      requestedRevision: coordinator.state.requestedRevision,
+      savedRevision: coordinator.state.requestedRevision
+    });
+  });
+
   it('keeps failed revisions dirty and recovers through one retry', async () => {
     const save = jest
       .fn<Promise<void>, []>()

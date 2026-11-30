@@ -22,6 +22,17 @@ from .settings import AgentConfigError, load_dsh_settings
 
 Emit = Callable[[dict[str, Any]], Awaitable[None]]
 
+
+def _same_emit_handler(first: Any, second: Any) -> bool:
+    """Compare emit callables by their bound owner, not by a fresh method."""
+    if first is None or second is None:
+        return first is second
+    first_owner = getattr(first, "__self__", None)
+    if first_owner is not None or getattr(second, "__self__", None) is not None:
+        return first_owner is getattr(second, "__self__", None)
+    return first is second
+
+
 # Legacy tool names for backward compatibility with existing tests/references
 ALLOWED_TOOLS = ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
 SYSTEM_PROMPT_APPEND = (
@@ -177,6 +188,7 @@ class AgentSession:
     ):
         self.cwd = cwd
         self.emit = emit
+        self._emit_sinks: list[Emit] = []
         self._runtime = runtime
         self.workspace_file = workspace_file
         self._is_detached = is_detached
@@ -223,6 +235,30 @@ class AgentSession:
     @property
     def is_running(self) -> bool:
         return self._running
+
+    def add_emit_sink(self, sink: Emit | None) -> None:
+        """Deliver this session's events to one more attached browser."""
+        if sink is None:
+            return
+        if self.emit is None:
+            self.emit = sink
+            return
+        for existing in [self.emit, *self._emit_sinks]:
+            if _same_emit_handler(existing, sink):
+                return
+        self._emit_sinks.append(sink)
+
+    def remove_emit_sink(self, sink: Emit | None) -> None:
+        """Stop delivering to a browser socket that closed or detached."""
+        if sink is None:
+            return
+        self._emit_sinks = [
+            existing
+            for existing in self._emit_sinks
+            if not _same_emit_handler(existing, sink)
+        ]
+        if _same_emit_handler(self.emit, sink):
+            self.emit = self._emit_sinks.pop(0) if self._emit_sinks else None
 
     def is_detached(self) -> bool:
         if self._is_detached:
@@ -830,17 +866,34 @@ class AgentSession:
             await self._emit_event(event)
             phase = event.get("phase")
             if phase == "started":
+                # The product event intentionally carries no raw payload; the
+                # projector keeps the bounded tool input for this projection so
+                # the execution record can show the actual command.
+                projected_input = (
+                    self._projector.tool_input(activity_id)
+                    if self._projector is not None
+                    else None
+                )
                 await self._emit_event(
                     {
                         "type": "tool_start",
                         "id": activity_id,
                         "name": self._tool_names.get(activity_id, ""),
-                        "input": {},
+                        "input": projected_input if projected_input is not None else {},
                         "startedAt": round(time.time() * 1000),
                     }
                 )
             elif phase == "finished":
-                output = str(event.get("outputSummary") or "")
+                # The product event only carries a 400-character summary; the
+                # execution record needs the real result or long logs are cut
+                # off mid-line. Fall back to the summary for older projectors.
+                output = (
+                    self._projector.tool_output(activity_id)
+                    if self._projector is not None
+                    else None
+                )
+                if output is None:
+                    output = str(event.get("outputSummary") or "")
                 await self._emit_event(
                     {
                         "type": "tool_end",
@@ -1003,18 +1056,40 @@ class AgentSession:
             self._tool_names = {}
 
     async def interrupt(self) -> None:
+        """Stop the running turn and always leave the browser with a settlement."""
         acp = self._acp
         if acp is None:
+            # Nothing is attached to cancel here, but the browser may still show
+            # a running cell. Settle it instead of returning silently.
+            await self._settle_interrupt()
             return
         try:
-            await acp.cancel()
+            cancelled = bool(await acp.cancel())
         except Exception as exc:  # noqa: BLE001 - transport errors must reach user
             message = self._safe_message(exc)
             if "not running" in message:
+                await self._settle_interrupt()
                 return
             await self._emit_event(
                 {"type": "error", "code": "runtime", "message": message}
             )
+            return
+        if not cancelled:
+            await self._settle_interrupt()
+
+    async def _settle_interrupt(self) -> None:
+        """Close a turn the runtime no longer owns so the UI can clear its cell.
+
+        A relayed ``session/cancel`` has no acknowledgement of its own. When the
+        ACP session has no prompt in flight there is nothing to cancel and no
+        runtime event will follow, so the browser would keep rendering a running
+        cell forever. This synthetic event only settles the view; it never
+        claims the runtime stopped something it did not own.
+        """
+        await self._emit_event({"type": "interrupt_settled"})
+        self._running = False
+        self._active_turn_id = None
+        self.active_cell_id = None
 
     async def resolve_permission(
         self,
@@ -1101,12 +1176,17 @@ class AgentSession:
         if self._running:
             self.turn_events.append(event)
             self.blocks = _apply_server_event(self.blocks, event)
-        try:
-            outcome = self.emit(event)
-            if outcome is not None and inspect.isawaitable(outcome):
-                await outcome
-        except Exception:
-            pass
+        # Every attached browser receives the event. Sockets that closed are
+        # detached by the handler; their emit returns early on a dead socket.
+        for sink in [self.emit, *self._emit_sinks]:
+            if sink is None:
+                continue
+            try:
+                outcome = sink(event)
+                if outcome is not None and inspect.isawaitable(outcome):
+                    await outcome
+            except Exception:
+                continue
 
 
 def dsh_storage_root() -> Path:

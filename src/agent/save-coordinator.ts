@@ -12,9 +12,12 @@ export interface SaveCoordinatorOptions {
   save: () => Promise<void>;
   onStateChange?: (state: SaveCoordinatorState) => void;
   debounceMs?: number;
+  /** Minimum gap between two writes; streaming bursts otherwise save back to back. */
+  minIntervalMs?: number;
 }
 
 const DEFAULT_DEBOUNCE_MS = 400;
+const DEFAULT_MIN_INTERVAL_MS = 2000;
 const MAX_ERROR_LENGTH = 500;
 
 export class WorkspaceSaveCoordinator {
@@ -24,6 +27,7 @@ export class WorkspaceSaveCoordinator {
   private error: string | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight: Promise<void> | null = null;
+  private lastSaveAt = 0;
 
   constructor(private readonly options: SaveCoordinatorOptions) {}
 
@@ -61,6 +65,10 @@ export class WorkspaceSaveCoordinator {
   }
 
   flush(): Promise<void> {
+    return this.startDrain(true);
+  }
+
+  private startDrain(force: boolean): Promise<void> {
     this.cancelTimer();
     if (this.inFlight) return this.inFlight;
     if (!this.dirty) {
@@ -69,7 +77,7 @@ export class WorkspaceSaveCoordinator {
       }
       return Promise.resolve();
     }
-    const running = this.drain();
+    const running = this.drain(force);
     this.inFlight = running;
     void running.then(
       () => {
@@ -94,14 +102,30 @@ export class WorkspaceSaveCoordinator {
     return true;
   }
 
-  private async drain(): Promise<void> {
+  private async drain(force: boolean): Promise<void> {
     while (this.savedRevision < this.requestedRevision) {
+      // Streaming deltas mark the workspace dirty several times per second. A
+      // bare while-loop then serializes and POSTs the whole notebook back to
+      // back (~6 writes/s on a multi-MB file), which janks and can crash the
+      // browser tab. Background (debounced) drains keep at most one write per
+      // minInterval; explicit flushes (turn end, tab close) stay prompt.
+      if (!force) {
+        const minInterval =
+          this.options.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS;
+        const elapsed = Date.now() - this.lastSaveAt;
+        if (this.lastSaveAt > 0 && elapsed < minInterval) {
+          await new Promise(resolve =>
+            setTimeout(resolve, minInterval - elapsed)
+          );
+        }
+      }
       const targetRevision = this.requestedRevision;
       this.error = null;
       this.setPhase('saving');
       try {
         this.options.synchronize();
         await this.options.save();
+        this.lastSaveAt = Date.now();
       } catch (error) {
         this.error = boundedError(error);
         this.setPhase('error');

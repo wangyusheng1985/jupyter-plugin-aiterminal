@@ -59,6 +59,7 @@ def test_schema_is_a_json_object_with_disabled_extra_settings():
         "apiProtocol",
         *CONFIG_FIELDS,
         *MODEL_LIST_FIELDS,
+        "modelInputModalities",
         *ADVANCED_FIELDS,
     }
 

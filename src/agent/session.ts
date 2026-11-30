@@ -145,6 +145,12 @@ export class AgentSession {
   currentModel: string | null = null;
   /** Slash commands the runtime advertised for this session. */
   commands: string[] = [];
+  /** Backoff state for the automatic reconnect after a dropped socket. */
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectDelayMs = AgentSession.INITIAL_RECONNECT_DELAY_MS;
+  private disposed = false;
+  private static readonly INITIAL_RECONNECT_DELAY_MS = 1000;
+  private static readonly MAX_RECONNECT_DELAY_MS = 30000;
 
   constructor(
     private readonly settings: ServerConnection.ISettings = ServerConnection.makeSettings(),
@@ -254,6 +260,7 @@ export class AgentSession {
 
   connect(): void {
     if (this.socket) return;
+    this.cancelReconnect();
     if (this.contextState !== 'reset') {
       this.contextState = 'connecting';
     }
@@ -278,6 +285,7 @@ export class AgentSession {
     socket.onopen = () => {
       if (socket !== this.socket) return;
       this.connected = true;
+      this.reconnectDelayMs = AgentSession.INITIAL_RECONNECT_DELAY_MS;
       this.pending
         .splice(0)
         .forEach(message => socket.send(JSON.stringify(message)));
@@ -400,6 +408,14 @@ export class AgentSession {
           this.activeCellId = null;
         }
       }
+      if (payload.type === 'interrupt_settled') {
+        // The server had no turn to cancel; clear the running view so the
+        // workspace can settle the cell instead of waiting forever.
+        this.running = false;
+        this.serverStateKnown = true;
+        this.serverActiveTurnId = null;
+        this.serverActiveCellId = null;
+      }
       if (payload.type === 'usage') {
         this.usage = {
           used: Math.max(0, payload.used),
@@ -422,6 +438,9 @@ export class AgentSession {
       this.running = false;
       this.rejectExec(new Error(this.error));
       this.notify();
+      // Some failures deliver only `error`; reconnect so the panel does not
+      // stay dead until the user reloads the page.
+      this.scheduleReconnect();
     };
     socket.onclose = () => {
       if (socket !== this.socket) return;
@@ -433,7 +452,70 @@ export class AgentSession {
       this.socket = null;
       this.rejectExec(new Error('Agent session closed.'));
       this.notify();
+      this.scheduleReconnect();
     };
+  }
+
+  /**
+   * Retry the socket with bounded exponential backoff.
+   *
+   * Without this, one dropped handshake (sleep, proxy, expired login cleared)
+   * left the panel showing `Connection error` forever: nothing in the previous
+   * implementation retried, so a run started afterwards never reached the
+   * server and its cell stayed "running" indefinitely.
+   */
+  private scheduleReconnect(): void {
+    if (this.disposed || this.reconnectTimer !== null) return;
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(
+      delay * 2,
+      AgentSession.MAX_RECONNECT_DELAY_MS
+    );
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.disposed || this.connected) return;
+      this.clearStaleSocket();
+      if (this.socket) return;
+      this.connect();
+    }, delay);
+  }
+
+  /**
+   * Drop a socket that is neither open nor connecting (only `error` fired, so
+   * `close` never nulled it). Without this, the retry would see a leftover
+   * socket, skip `connect()`, and the panel would stay dead anyway.
+   */
+  private clearStaleSocket(): void {
+    const socket = this.socket;
+    if (!socket) return;
+    if (
+      socket.readyState === WebSocket.OPEN ||
+      socket.readyState === WebSocket.CONNECTING
+    ) {
+      return;
+    }
+    this.socket = null;
+    this.detachSocket(socket);
+  }
+
+  /** Drop a pending backoff retry, for example when the tab goes offline. */
+  private cancelReconnect(): void {
+    if (this.reconnectTimer === null) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
+  /**
+   * Immediate reconnect, used by `online`/`visibilitychange` handlers. A tab
+   * that was hidden or offline should not wait for the backoff timer.
+   */
+  reconnectNow(): void {
+    if (this.disposed || this.connected) return;
+    this.clearStaleSocket();
+    if (this.socket) return;
+    this.cancelReconnect();
+    this.reconnectDelayMs = AgentSession.INITIAL_RECONNECT_DELAY_MS;
+    this.connect();
   }
 
   sendUser(
@@ -590,6 +672,8 @@ export class AgentSession {
   }
 
   close(): void {
+    this.disposed = true;
+    this.cancelReconnect();
     const socket = this.socket;
     this.socket = null;
     this.detachSocket(socket);

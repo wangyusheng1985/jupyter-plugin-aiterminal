@@ -181,13 +181,47 @@ export interface DeriveTurnOptions {
   touch?: boolean;
 }
 
+function settleActivityForTerminalTurn(
+  status: TurnStatus,
+  activity: TurnActivity
+): TurnActivity {
+  if (status === 'running' || status === 'pending') return activity;
+  if (activity.kind === 'tool' && activity.status === 'running') {
+    return { ...activity, status: status === 'error' ? 'error' : 'done' };
+  }
+  if (activity.kind === 'thinking' && activity.status === 'started') {
+    return { ...activity, status: 'finished' };
+  }
+  if (activity.kind === 'install' && activity.status === 'started') {
+    return { ...activity, status: status === 'error' ? 'failed' : 'ok' };
+  }
+  return activity;
+}
+
 export function deriveTurn(
   turn: ChatTurn,
   blocks: ChatBlock[],
   options: DeriveTurnOptions = {}
 ): ChatTurn {
   const touch = options.touch !== false;
-  const timeline = timelineFromBlocks(blocks);
+  const rawTimeline = timelineFromBlocks(blocks);
+  const timeline = rawTimeline.map((activity, index) => {
+    // Any activity followed by another activity is necessarily over, even
+    // when the runtime never emitted its explicit completion marker. Only the
+    // final activity may still be in flight while the turn is running.
+    if (index < rawTimeline.length - 1) {
+      if (activity.kind === 'thinking' && activity.status === 'started') {
+        return { ...activity, status: 'finished' as const };
+      }
+      if (activity.kind === 'tool' && activity.status === 'running') {
+        return { ...activity, status: 'done' as const };
+      }
+      if (activity.kind === 'install' && activity.status === 'started') {
+        return { ...activity, status: 'ok' as const };
+      }
+    }
+    return settleActivityForTerminalTurn(turn.status, activity);
+  });
   const outcome = resolveOutcome(turn, timeline);
   const consumedActivityIds = outcome.consumedActivityId
     ? new Set([outcome.consumedActivityId])
